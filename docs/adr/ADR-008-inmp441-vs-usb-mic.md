@@ -1,5 +1,7 @@
 # ADR-008: INMP441 I2S microphone vs USB microphone
 
+> **Part replaced by ADR-017:** the ICS-43434, with the same wiring. The reasons for I2S over USB still hold.
+
 ## Context
 The system requires a microphone for snoring detection, breathing sounds, and apnea audio signatures. Two practical options are a USB condenser microphone and the INMP441 I2S digital microphone.
 

@@ -15,7 +15,7 @@ Reviewing the software before the first real night showed that several modules m
 
 **Settings live outside the code.** Every constant in `server/config.py` can be overridden in `basecamp.env`, so the notification topic and passwords stay out of git and an update does not overwrite them.
 
-**The web app has no login.** It is one process on a trusted home network, sends no CORS headers, and also serves the built dashboard. Exposing it further needs authentication first.
+**One password for the web app.** Other devices give `APP_PASSWORD` (HTTP basic auth), which `pi_setup.sh` generates; without the setting there is no login. The app is one process on a home network, sends no CORS headers, and also serves the built dashboard. The password travels unencrypted, so the port must not be forwarded to the internet.
 
 ## Consequences
 - Nights with a broken sensor score on less evidence. The dashboard shows a dash for what was not measured.

@@ -90,6 +90,6 @@ The front face uses 1mm PLA membranes over the HLK-LD2410C radar aperture (24 x 
 
 ---
 
-## INMP441 mic funnel
+## Microphone opening
 
 The v4 enclosure adds a O6->O2.5 waveguide in the front wall behind the INMP441 mounting position. The funnel maintains acoustic directionality toward the bed while reducing susceptibility to near-field noise from the enclosure interior. Mount the INMP441 flush against the funnel opening; foam tape secures the rear face.

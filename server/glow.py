@@ -1,9 +1,8 @@
 """
 Recovery glow LED controller.
 
-Drives an RGB LED (common-cathode, through resistors) mounted in the O3 hole
-in the lid, in front of the screen pod. Colour maps from the morning recovery
-score (0-100):
+Drives an RGB LED (common-cathode, through resistors) in the bedside unit. Colour maps
+from the morning recovery score (0-100):
 
     green  >= GLOW_GREEN_THRESHOLD (default 70)
     amber  >= GLOW_AMBER_THRESHOLD (default 40)
