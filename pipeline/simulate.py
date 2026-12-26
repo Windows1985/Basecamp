@@ -1,6 +1,10 @@
 """
-Simulates a realistic night of sleep data and writes it to the database.
+Simulates realistic nights of sleep data and writes them to the database.
+
+    python pipeline/simulate.py                 # one night
+    python pipeline/simulate.py --nights 30     # a month, with evening/morning logs
 """
+import argparse
 import os
 import sys
 from datetime import datetime, timedelta
@@ -8,37 +12,52 @@ from datetime import datetime, timedelta
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection, init_db
+from server.db import connect, init_db
+from server.sessions import link_evening_log
+from server.timeutil import local_to_utc, night_date, utc_iso
 
 
-def simulate_night(quality=0.8, start_time=None, db_path=None):
+def _free_start(db_path, start):
+    """Move start back a day at a time until the night does not overlap a stored one."""
+    with connect(db_path) as conn:
+        while conn.execute(
+            "SELECT 1 FROM sleep_sessions "
+            "WHERE bed_entry < ? AND COALESCE(bed_exit, bed_entry) > ?",
+            (utc_iso(local_to_utc(start) + timedelta(hours=9)), utc_iso(local_to_utc(start))),
+        ).fetchone():
+            start -= timedelta(days=1)
+    return start
+
+
+def simulate_night(quality=0.8, start_time=None, db_path=None, seed=None):
     """
     Generate a realistic night of sleep data and write it to the database.
 
     quality : float 0.0-1.0  (0 = terrible night, 1 = perfect night)
-    start_time : datetime for bed entry; defaults to last night 22:30
+    start_time : local datetime for bed entry; defaults to the most recent 22:30
+                 with no session on it, so repeated runs add nights
     db_path : path to SQLite database
+    seed : makes the night reproducible
 
     Returns the session_id of the created sleep session.
     """
+    return simulate_night_with_truth(quality, start_time, db_path, seed)[0]
+
+
+def simulate_night_with_truth(quality=0.8, start_time=None, db_path=None, seed=None):
+    """simulate_night(), also returning the true stage (WAKE/DEEP/LIGHT_REM) per window."""
     if db_path is None:
         from server.config import DB_PATH
         db_path = DB_PATH
 
-    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     init_db(db_path)
-
-    seed = int(datetime.now().timestamp() * 1000) % (2**31)
     rng = np.random.default_rng(seed)
 
     # --- Session timing --------------------------------------------------
     if start_time is None:
-        now = datetime.now()
-        start_time = now.replace(
-            hour=22, minute=30, second=0, microsecond=0
-        ) - timedelta(days=1)
-
-    bed_entry = start_time
+        start_time = _free_start(db_path, datetime.now().replace(
+            hour=22, minute=30, second=0, microsecond=0) - timedelta(days=1))
+    bed_entry = local_to_utc(start_time)
 
     # Duration 7-8 h; poor-quality nights tend to be shorter
     base_hours = 7.0 + float(rng.uniform(0, 1.0))
@@ -116,15 +135,17 @@ def simulate_night(quality=0.8, start_time=None, db_path=None):
                     mp[aw_i + k] = float(rng.uniform(0.45, 0.9))
                     br[aw_i + k] = float(rng.uniform(15, 20))
 
+    truth = np.full(n_samples, "LIGHT_REM", dtype=object)
+    truth[deep_sleep_mask] = "DEEP"
+    truth[awake_mask | (mp >= 0.45)] = "WAKE"
+
     # --- Environmental sensors --------------------------------------------
 
-    # CO2: rises from 420 to 1600-2000 ppm then plateaus
-    co2_peak = 1600 + (1.0 - quality) * 400 + float(rng.uniform(-100, 100))
+    # CO2 climbs and plateaus: around 900 ppm with a window open, 1900 with it shut
+    co2_peak = 900 + (1.0 - quality) * 1000 + float(rng.uniform(-100, 100))
     co2 = 420.0 + (co2_peak - 420.0) * (1.0 - np.exp(-t_min / 150.0))
     # Slight drop after ~4 h (improved ventilation heuristic)
-    co2[t_min > total_minutes * 0.55] -= (
-        (co2[t_min > total_minutes * 0.55] - 1200.0) * 0.10
-    )
+    co2[t_min > total_minutes * 0.55] *= 0.95
     co2 += rng.normal(0, 20, n_samples)
     co2 = np.clip(co2, 400, 2500)
 
@@ -165,81 +186,115 @@ def simulate_night(quality=0.8, start_time=None, db_path=None):
                     snore_mask[ps + k] = True
 
     # --- Write to database -------------------------------------------------
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
+    iso = [ts.isoformat() for ts in timestamps]
+    with connect(db_path) as conn:
+        session_id = conn.execute(
             "INSERT INTO sleep_sessions (bed_entry, bed_exit, duration_hours) VALUES (?, ?, ?)",
             (bed_entry.isoformat(), bed_exit.isoformat(), base_hours),
-        )
-        session_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        ).lastrowid
 
-        # Sensor readings
         conn.executemany(
             "INSERT INTO sensor_readings "
-            "(timestamp, temperature, humidity, co2_ppm, voc_index, light_lux) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    ts.isoformat(),
-                    float(temperature[i]),
-                    float(humidity[i]),
-                    float(co2[i]),
-                    float(voc[i]),
-                    float(light[i]),
-                )
-                for i, ts in enumerate(timestamps)
-            ],
+            "(timestamp, temperature, humidity, co2_ppm, voc_index, light_lux, max_lux) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            zip(iso, temperature.tolist(), humidity.tolist(), co2.tolist(), voc.tolist(),
+                light.tolist(), (light * 1.1).tolist()),
         )
 
-        # CSI readings — four nodes with small per-node offsets
-        csi_rows = []
-        for node_id in ("node_01", "node_02", "node_03", "node_04"):
-            offset = float(rng.uniform(-0.3, 0.3))
-            for i, ts in enumerate(timestamps):
-                csi_rows.append((
-                    ts.isoformat(),
-                    float(max(0, br[i] + offset + rng.normal(0, 0.1))),
-                    float(mp[i]),
-                    node_id,
-                ))
+        # CSI readings: both nodes with a small offset each, plus the fused result
+        for node_id in ("node_01", "node_02", "fused"):
+            offset = 0.0 if node_id == "fused" else float(rng.uniform(-0.3, 0.3))
+            node_br = np.maximum(0, br + offset + rng.normal(0, 0.1, n_samples))
+            conn.executemany(
+                "INSERT INTO csi_readings "
+                "(timestamp, breathing_rate, movement_power, node_id, signal_quality) "
+                "VALUES (?, ?, ?, ?, ?)",
+                zip(iso, node_br.tolist(), mp.tolist(), [node_id] * n_samples,
+                    np.clip(rng.normal(0.85, 0.08, n_samples), 0, 1).tolist()),
+            )
+
         conn.executemany(
-            "INSERT INTO csi_readings (timestamp, breathing_rate, movement_power, node_id) "
-            "VALUES (?, ?, ?, ?)",
-            csi_rows,
-        )
-
-        # Radar events
-        conn.execute(
             "INSERT INTO radar_events "
             "(timestamp, event_type, presence, still_distance, moving_distance) "
             "VALUES (?, ?, ?, ?, ?)",
-            (bed_entry.isoformat(), "bed_entry", 1, 0.5, 0.0),
-        )
-        conn.execute(
-            "INSERT INTO radar_events "
-            "(timestamp, event_type, presence, still_distance, moving_distance) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (bed_exit.isoformat(), "bed_exit", 0, 0.0, 1.5),
+            [(iso[0], "bed_entry", 1, 120, 0)]
+            + [(ts, "reading", 1, 120, int(m * 60)) for ts, m in zip(iso, mp)]
+            + [(bed_exit.isoformat(), "bed_exit", 0, 0, 0)],
         )
 
-        # Audio chunks
         conn.executemany(
-            "INSERT INTO audio_chunks (timestamp, tier, duration_seconds, file_path) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO audio_chunks (timestamp, tier, duration_seconds) VALUES (?, ?, 30.0)",
             [
-                (
-                    ts.isoformat(),
-                    "snore" if snore_mask[i]
-                    else ("ambient" if (mp[i] > 0.2 or br[i] > 16) else "silence"),
-                    30.0,
-                    f"audio/{ts.strftime('%Y%m%d_%H%M%S')}.wav",
-                )
-                for i, ts in enumerate(timestamps)
+                (iso[i], "snore" if snore_mask[i]
+                 else ("ambient" if (mp[i] > 0.2 or br[i] > 16) else "silence"))
+                for i in range(n_samples)
             ],
         )
 
-        conn.commit()
-    finally:
-        conn.close()
+    return session_id, truth.tolist()
 
-    return session_id
+
+def simulate_history(nights, db_path, seed=None, run_pipeline=True):
+    """
+    Simulate consecutive nights ending with the last one, plus the logs around them.
+
+    Late caffeine and stress lower the quality of the night, and the morning rating
+    follows the quality, so the insights page has something real to find.
+    """
+    init_db(db_path)
+    rng = np.random.default_rng(seed)
+    last = datetime.now().replace(hour=22, minute=30, second=0, microsecond=0)
+    for back in range(nights, 0, -1):
+        start = last - timedelta(days=back) + timedelta(minutes=float(rng.normal(0, 25)))
+        stress = int(rng.integers(1, 11))
+        caffeine = int(rng.integers(9, 20))
+        exercise = int(rng.random() < 0.5)
+        quality = float(np.clip(
+            0.95 - 0.045 * stress - 0.035 * max(0, caffeine - 12) + 0.08 * exercise
+            + rng.normal(0, 0.08), 0.05, 1.0))
+        with connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO evening_log (timestamp, date, caffeine_last_dose, exercise, "
+                "exercise_intensity, screen_off_time, stress) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (utc_iso(local_to_utc(start - timedelta(hours=1))), night_date(start),
+                 f"{caffeine:02d}:00", exercise, int(rng.integers(3, 9)) if exercise else None,
+                 (start - timedelta(minutes=float(rng.uniform(5, 60)))).strftime("%H:%M"),
+                 stress),
+            )
+        session_id = simulate_night(quality, start, db_path, seed=int(rng.integers(2**31)))
+
+        def rating(noise=0.9, quality=quality):
+            return int(np.clip(round(1 + 9 * quality + rng.normal(0, noise)), 1, 10))
+
+        with connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT bed_entry, bed_exit FROM sleep_sessions WHERE id=?", (session_id,)
+            ).fetchone()
+            link_evening_log(conn, session_id, row["bed_entry"])
+            conn.execute(
+                "INSERT INTO morning_log (timestamp, session_id, recovery, energy, clarity, mood) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (row["bed_exit"], session_id, rating(), rating(), rating(1.2), rating(1.5)),
+            )
+        if run_pipeline:
+            from pipeline.batch import run_pipeline as run
+            run(session_id=session_id, db_path=db_path)
+
+
+if __name__ == "__main__":
+    from server.config import DB_PATH
+
+    parser = argparse.ArgumentParser(description="Write simulated nights to the database")
+    parser.add_argument("--quality", type=float, default=0.8, help="0 terrible ... 1 perfect")
+    parser.add_argument("--nights", type=int, default=1,
+                        help="more than one also fills in the logs and runs the pipeline")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--db", default=DB_PATH, help="Database path")
+    args = parser.parse_args()
+
+    if args.nights > 1:
+        simulate_history(args.nights, args.db, seed=args.seed)
+    else:
+        created = simulate_night(args.quality, db_path=args.db, seed=args.seed)
+        print(f"Created session {created} in {args.db}")
+        print("Next: python pipeline/batch.py")

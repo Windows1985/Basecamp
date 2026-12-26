@@ -1,138 +1,123 @@
 """
 Calculates the four-component weighted recovery score and persists it.
+
+Each component is a weighted mean of subscores between 0 and 1. A subscore whose
+feature was not measured is left out and the remaining weights are scaled up, so a
+broken CO2 sensor neither costs nor earns points.
 """
 import os
 import sys
-from datetime import datetime, timezone
-
-import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection
+from server.config import RECOVERY_WEIGHTS
+from server.db import connect
+from server.timeutil import utc_iso
+
+# component -> {subscore: share of the component}
+SUBSCORE_WEIGHTS = {
+    "architecture": {"deep": 0.35, "rem": 0.25, "efficiency": 0.20, "duration": 0.20},
+    "continuity": {"awakenings": 0.60, "onset": 0.40},
+    "breathing": {"regularity": 0.30, "apnea": 0.45, "snoring": 0.25},
+    "environment": {"co2": 0.40, "temperature": 0.30, "voc": 0.15, "light": 0.15},
+}
+
+# Below this share of the total weight a score would mostly describe what was
+# missing, so none is given. Without CSI (no staging) a night reaches about 0.4.
+MIN_COVERAGE = 0.5
 
 
 def _clamp(value, lo=0.0, hi=1.0):
     return max(lo, min(hi, value))
 
 
+def _co2_score(peak):
+    if peak <= 800:
+        return 1.0
+    if peak <= 1000:
+        return 1.0 - (peak - 800) / 200 * 0.3
+    if peak <= 1500:
+        return 0.7 - (peak - 1000) / 500 * 0.4
+    return max(0.0, 0.3 - (peak - 1500) / 1000 * 0.3)
+
+
+# subscore -> (feature it needs, function of that feature)
+_SUBSCORES = {
+    # Targets: deep 20 %, REM 25 %, efficiency 85 %, duration 7.5 h
+    "deep":        ("deep_sleep_proportion", lambda v: v / 0.20),
+    "rem":         ("rem_proportion", lambda v: v / 0.25),
+    "efficiency":  ("sleep_efficiency", lambda v: v / 0.85),
+    "duration":    ("total_sleep_duration_hours", lambda v: v / 7.5),
+    # Targets: no awakenings, asleep within 20 min
+    "awakenings":  ("awakening_count", lambda v: 1.0 - v * 0.12),
+    "onset":       ("sleep_onset_latency_minutes", lambda v: 1.0 - max(0.0, v - 20.0) / 40.0),
+    "regularity":  ("breathing_regularity", lambda v: v * 1.5),
+    "apnea":       ("apnea_count", lambda v: 1.0 - v * 0.18),
+    "snoring":     ("snoring_duration_minutes", lambda v: 1.0 - v / 60.0),
+    "co2":         ("peak_co2", _co2_score),
+    "temperature": ("temperature_optimality", lambda v: v),
+    "voc":         ("voc_peak", lambda v: 1.0 - max(0.0, v - 100) / 200),
+    "light":       ("light_intrusion_events", lambda v: 1.0 - v * 0.2),
+}
+
+
+def compute_subscores(features):
+    """{subscore: 0..1, or None if its feature was not measured}."""
+    return {
+        name: None if features.get(key) is None else _clamp(function(features[key]))
+        for name, (key, function) in _SUBSCORES.items()
+    }
+
+
+def _weighted_mean(values, weights):
+    """(mean over the values that exist, share of the weight they cover)."""
+    known = {k: w for k, w in weights.items() if values.get(k) is not None}
+    covered = sum(known.values())
+    if not covered:
+        return None, 0.0
+    return sum(values[k] * w for k, w in known.items()) / covered, covered
+
+
 def calculate_recovery_score(features, session_id, db_path):
     """
     Compute the four-component weighted recovery score from extracted features.
 
-    Writes scores to recovery_scores table and returns a dict with all scores
-    plus the features that drove them.
+    Writes scores to recovery_scores (replacing an earlier run for this session) and
+    returns them, with the subscores that drove them under "subscores". Components
+    without any data are None; so is the total if too little was measured.
     """
-    # ---- Architecture (40 %) --------------------------------------------
-    # Targets: deep 20 %, REM 25 %, efficiency 85 %, duration 7.5 h
-    deep_score = _clamp(features["deep_sleep_proportion"] / 0.20)
-    rem_score = _clamp(features["rem_proportion"] / 0.25)
-    eff_score = _clamp(features["sleep_efficiency"] / 0.85)
-    dur_score = _clamp(features["total_sleep_duration_hours"] / 7.5)
+    subscores = compute_subscores(features)
+    components, coverage = {}, 0.0
+    for component, weights in SUBSCORE_WEIGHTS.items():
+        components[component], covered = _weighted_mean(subscores, weights)
+        coverage += covered * RECOVERY_WEIGHTS[component]
 
-    architecture_score = (
-        deep_score * 0.35
-        + rem_score * 0.25
-        + eff_score * 0.20
-        + dur_score * 0.20
-    )
-
-    # ---- Continuity (25 %) ----------------------------------------------
-    # Target: 0 awakenings, onset < 20 min
-    aw_penalty = _clamp(1.0 - features["awakening_count"] * 0.12)
-    onset = features["sleep_onset_latency_minutes"]
-    onset_score = _clamp(1.0 - max(0.0, onset - 20.0) / 40.0)
-
-    continuity_score = aw_penalty * 0.60 + onset_score * 0.40
-
-    # ---- Breathing (20 %) -----------------------------------------------
-    br_reg = features.get("breathing_regularity")
-    reg_score = _clamp((br_reg if br_reg is not None else 0.5) * 1.5)
-    apnea_score = _clamp(1.0 - features["apnea_count"] * 0.18)
-    snore_score = _clamp(1.0 - features["snoring_duration_minutes"] / 60.0)
-
-    breathing_score = reg_score * 0.30 + apnea_score * 0.45 + snore_score * 0.25
-
-    # Low-confidence penalty: if >50 % of windows were low confidence, discount
+    # Breathing measured through a poor signal is worth less: above 50 % of
+    # low-confidence windows, discount it proportionally
     low_conf_pct = float(features.get("csi_low_confidence_pct") or 0.0)
-    if low_conf_pct > 50.0:
-        penalty = (low_conf_pct - 50.0) / 100.0
-        breathing_score *= (1.0 - penalty)
+    if low_conf_pct > 50.0 and components["breathing"] is not None:
+        components["breathing"] *= 1.0 - (low_conf_pct - 50.0) / 100.0
 
-    # ---- Environment (15 %) ---------------------------------------------
-    peak_co2 = features["peak_co2"]
-    if peak_co2 <= 800:
-        co2_score = 1.0
-    elif peak_co2 <= 1000:
-        co2_score = 1.0 - (peak_co2 - 800) / 200 * 0.3
-    elif peak_co2 <= 1500:
-        co2_score = 0.7 - (peak_co2 - 1000) / 500 * 0.4
-    else:
-        co2_score = max(0.0, 0.3 - (peak_co2 - 1500) / 1000 * 0.3)
+    total, _ = _weighted_mean(components, RECOVERY_WEIGHTS)
 
-    temp_score = _clamp(features["temperature_optimality"])
-    voc_score = _clamp(1.0 - max(0.0, features["voc_peak"] - 100) / 200)
-    light_score = _clamp(1.0 - features["light_intrusion_events"] * 0.2)
+    def points(value):
+        return None if value is None else round(_clamp(value) * 100, 1)
 
-    environment_score = (
-        co2_score * 0.40
-        + temp_score * 0.30
-        + voc_score * 0.15
-        + light_score * 0.15
-    )
-
-    # ---- Weighted total -------------------------------------------------
-    from server.config import RECOVERY_WEIGHTS
-    total_score = (
-        architecture_score * RECOVERY_WEIGHTS["architecture"]
-        + continuity_score * RECOVERY_WEIGHTS["continuity"]
-        + breathing_score * RECOVERY_WEIGHTS["breathing"]
-        + environment_score * RECOVERY_WEIGHTS["environment"]
-    )
-    total_score_100 = round(_clamp(total_score) * 100, 1)
-
-    # ---- Persist --------------------------------------------------------
-    now = datetime.now().isoformat()
-    conn = get_connection(db_path)
-    try:
+    scores = {
+        "session_id": session_id,
+        **{f"{name}_score": points(value) for name, value in components.items()},
+        "total_score": points(total) if coverage >= MIN_COVERAGE else None,
+        "low_confidence_pct": low_conf_pct or None,
+    }
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM recovery_scores WHERE session_id = ?", (session_id,))
         conn.execute(
             """
             INSERT INTO recovery_scores
               (session_id, timestamp, architecture_score, continuity_score,
                breathing_score, environment_score, total_score, low_confidence_pct)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (:session_id, :timestamp, :architecture_score, :continuity_score,
+                    :breathing_score, :environment_score, :total_score, :low_confidence_pct)
             """,
-            (
-                session_id,
-                now,
-                round(architecture_score * 100, 1),
-                round(continuity_score * 100, 1),
-                round(breathing_score * 100, 1),
-                round(environment_score * 100, 1),
-                total_score_100,
-                low_conf_pct if low_conf_pct > 0 else None,
-            ),
+            {**scores, "timestamp": utc_iso()},
         )
-        conn.commit()
-    finally:
-        conn.close()
-
-    return {
-        "session_id": session_id,
-        "architecture_score": round(architecture_score * 100, 1),
-        "continuity_score": round(continuity_score * 100, 1),
-        "breathing_score": round(breathing_score * 100, 1),
-        "environment_score": round(environment_score * 100, 1),
-        "total_score": total_score_100,
-        "low_confidence_pct": low_conf_pct if low_conf_pct > 0 else None,
-        # sub-scores used in attribution
-        "_deep_score": deep_score,
-        "_rem_score": rem_score,
-        "_eff_score": eff_score,
-        "_dur_score": dur_score,
-        "_aw_penalty": aw_penalty,
-        "_onset_score": onset_score,
-        "_apnea_score": apnea_score,
-        "_snore_score": snore_score,
-        "_co2_score": co2_score,
-        "_temp_score": temp_score,
-    }
+    return {**scores, "coverage": round(coverage, 2), "subscores": subscores}

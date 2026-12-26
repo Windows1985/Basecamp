@@ -5,199 +5,107 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection
+from pipeline.attribution import load_factors
+from pipeline.trends import load_persistent_factors
+from server import notify
+from server.db import connect
+from server.timeutil import local_hhmm
+
+MAX_TRENDS = 2
+LOW_CONFIDENCE_NOTE_PCT = 20
+
+# What to try when a factor cost the most points. Keys as in pipeline/score.py.
+_ADVICE = {
+    "deep": "keep the bedroom cool and dark, and avoid alcohol and late exercise.",
+    "rem": "most REM comes late in the night, so protect the last hour of sleep.",
+    "efficiency": "go to bed only when sleepy, and keep the same wake-up time.",
+    "duration": "go to bed 30-60 minutes earlier to get closer to 7.5h.",
+    "awakenings": "cut caffeine after 2pm and keep a consistent bedtime.",
+    "onset": "put screens away and dim the lights an hour before bed.",
+    "regularity": "try sleeping on your side.",
+    "apnea": "try sleeping on your side. This is not a diagnosis; if pauses keep "
+             "showing up, talk to a doctor.",
+    "snoring": "try sleeping on your side to keep the airway open.",
+    "co2": "crack a window or leave the bedroom door open tonight.",
+    "temperature": "aim for 18-20°C in the bedroom.",
+    "voc": "air the bedroom before bed.",
+    "light": "block light sources and keep the phone face down.",
+}
 
 
-def _build_recommendation(features, scores):
-    """Return one actionable sentence based on the worst factor."""
-    worst_score = min(
-        scores["architecture_score"],
-        scores["continuity_score"],
-        scores["breathing_score"],
-        scores["environment_score"],
-    )
-
-    if scores["environment_score"] == worst_score and features["peak_co2"] > 1200:
-        return (
-            f"CO2 peaked at {features['peak_co2']:.0f}ppm — elevated CO2 may have "
-            "contributed to sleep disruption; try cracking a window before bed."
-        )
-    if scores["environment_score"] == worst_score and features["mean_temperature"] > 21:
-        return (
-            f"The bedroom reached {features['mean_temperature']:.1f}°C — lowering "
-            "the temperature to 18-20°C can meaningfully improve deep sleep."
-        )
-    if scores["breathing_score"] == worst_score:
-        if features["apnea_count"] >= 5:
-            return (
-                f"{features['apnea_count']} apnea events were detected — consider "
-                "checking your sleep position or speaking to a doctor about sleep apnoea."
-            )
-        return (
-            f"Snoring lasted {features['snoring_duration_minutes']:.0f} minutes — "
-            "try sleeping on your side to reduce airway restriction."
-        )
-    if scores["continuity_score"] == worst_score:
-        return (
-            f"{features['awakening_count']} awakenings disrupted your sleep — "
-            "reducing caffeine after 2pm and keeping a consistent bedtime may help."
-        )
-    if scores["architecture_score"] == worst_score:
-        return (
-            f"You slept {features['total_sleep_duration_hours']:.1f}h — "
-            "an earlier bedtime of 30-60 minutes would help reach the 7.5h target."
-        )
-    return (
-        "Maintain your current sleep habits — this was a strong night overall."
-    )
+def _recommendation(conn, session_id):
+    """One actionable sentence about whatever cost the most points."""
+    worst = conn.execute(
+        "SELECT feature_name, feature_key FROM shap_values "
+        "WHERE session_id = ? AND shap_value < 0 AND feature_key IS NOT NULL "
+        "ORDER BY shap_value LIMIT 1", (session_id,),
+    ).fetchone()
+    if worst is None or worst["feature_key"] not in _ADVICE:
+        return "Nothing stood out. Keep doing what you are doing."
+    advice = _ADVICE[worst["feature_key"]]
+    return f"{worst['feature_name']}: {advice}"
 
 
-def generate_report(session_id, db_path):
-    """
-    Read scores and attributions for a session, build a formatted report,
-    send it via ntfy, and return the report string.
-    """
-    from server.config import NTFY_SERVER, NTFY_TOPIC
+def _bullets(lines):
+    return "\n".join(f"  - {line}" for line in lines) or "  - (none)"
 
-    conn = get_connection(db_path)
-    try:
-        score_row = conn.execute(
-            """
-            SELECT architecture_score, continuity_score, breathing_score,
-                   environment_score, total_score, low_confidence_pct
-            FROM recovery_scores WHERE session_id = ?
-            ORDER BY timestamp DESC LIMIT 1
-            """,
-            (session_id,),
+
+def build_report(session_id, db_path):
+    """(report text, total score or None), or (None, None) if the night has no score."""
+    with connect(db_path) as conn:
+        score = conn.execute(
+            "SELECT rs.*, ss.bed_entry, ss.bed_exit, ss.duration_hours "
+            "FROM latest_scores rs JOIN sleep_sessions ss ON ss.id = rs.session_id "
+            "WHERE rs.session_id = ?", (session_id,),
         ).fetchone()
+        if score is None:
+            return None, None
+        positives, negatives = load_factors(conn, session_id)
+        trends = load_persistent_factors(conn, session_id)[:MAX_TRENDS]
+        recommendation = _recommendation(conn, session_id)
 
-        shap_rows = conn.execute(
-            "SELECT feature_name, shap_value FROM shap_values WHERE session_id = ? "
-            "ORDER BY shap_value DESC",
-            (session_id,),
-        ).fetchall()
+    def points(name):
+        value = score[f"{name}_score"]
+        return "n/a" if value is None else f"{value:.0f}"
 
-        session_row = conn.execute(
-            "SELECT bed_entry, bed_exit, duration_hours FROM sleep_sessions WHERE id = ?",
-            (session_id,),
-        ).fetchone()
-    finally:
-        conn.close()
+    total = score["total_score"]
+    headline = (f"Recovery: {total:.0f}/100" if total is not None
+                else "Recovery: not enough sensor data for a score")
+    sections = [
+        f"{headline}\nIn bed {local_hhmm(score['bed_entry'])}-{local_hhmm(score['bed_exit'])} "
+        f"({score['duration_hours'] or 0:.1f}h)",
+        f"Architecture: {points('architecture')}  Continuity: {points('continuity')}  "
+        f"Breathing: {points('breathing')}  Environment: {points('environment')}",
+        f"Positive:\n{_bullets(positives)}",
+        f"Negative:\n{_bullets(negatives)}",
+    ]
+    if trends:
+        lines = (t["magnitude_description"] for t in trends)
+        sections.append("Trends:\n" + "\n".join(
+            f"  {line[0].upper()}{line[1:]}" for line in lines))
+    sections.append(f"Recommendation: {recommendation}")
 
-    if score_row is None:
+    low_conf = score["low_confidence_pct"] or 0
+    if low_conf > LOW_CONFIDENCE_NOTE_PCT:
+        sections.append(f"Note: breathing rate unavailable for {low_conf:.0f}% of the night "
+                        "due to signal quality.")
+    return "\n\n".join(sections), total
+
+
+def generate_report(session_id, db_path, send=True):
+    """
+    Build the report for a scored session, push it via ntfy unless send is False,
+    and return it.
+    """
+    report, total = build_report(session_id, db_path)
+    if report is None:
         return "No recovery score found for this session."
-
-    total = score_row["total_score"]
-    arch = score_row["architecture_score"]
-    cont = score_row["continuity_score"]
-    brth = score_row["breathing_score"]
-    env = score_row["environment_score"]
-
-    positives = [r["feature_name"] for r in shap_rows if r["shap_value"] > 0][:3]
-    negatives = [r["feature_name"] for r in shap_rows if r["shap_value"] <= 0][:3]
-
-    # Reconstruct features dict from scores for recommendation logic
-    # (approximate — full features not stored in DB, but enough for recommendation)
-    mock_features = {
-        "peak_co2": 0,
-        "mean_temperature": 19.0,
-        "apnea_count": 0,
-        "snoring_duration_minutes": 0,
-        "awakening_count": 0,
-        "total_sleep_duration_hours": session_row["duration_hours"] if session_row else 7.0,
-    }
-
-    # Try to load actual values from the database for a better recommendation
-    conn2 = get_connection(db_path)
-    try:
-        bed_entry = session_row["bed_entry"] if session_row else None
-        bed_exit = session_row["bed_exit"] if session_row else None
-        if bed_entry and bed_exit:
-            co2_row = conn2.execute(
-                "SELECT MAX(co2_ppm) AS peak FROM sensor_readings "
-                "WHERE timestamp >= ? AND timestamp <= ?",
-                (bed_entry, bed_exit),
-            ).fetchone()
-            temp_row = conn2.execute(
-                "SELECT AVG(temperature) AS avg_temp FROM sensor_readings "
-                "WHERE timestamp >= ? AND timestamp <= ?",
-                (bed_entry, bed_exit),
-            ).fetchone()
-            apnea_count = conn2.execute(
-                "SELECT COUNT(*) AS cnt FROM csi_readings "
-                "WHERE timestamp >= ? AND timestamp <= ? AND breathing_rate < 2",
-                (bed_entry, bed_exit),
-            ).fetchone()
-            snore_count = conn2.execute(
-                "SELECT COUNT(*) AS cnt FROM audio_chunks "
-                "WHERE timestamp >= ? AND timestamp <= ? AND tier = 'snore'",
-                (bed_entry, bed_exit),
-            ).fetchone()
-
-            if co2_row and co2_row["peak"]:
-                mock_features["peak_co2"] = float(co2_row["peak"])
-            if temp_row and temp_row["avg_temp"]:
-                mock_features["mean_temperature"] = float(temp_row["avg_temp"])
-            if apnea_count:
-                mock_features["apnea_count"] = int(apnea_count["cnt"]) // 4  # 4 nodes
-            if snore_count:
-                mock_features["snoring_duration_minutes"] = int(snore_count["cnt"]) * 30 / 60
-    finally:
-        conn2.close()
-
-    recommendation = _build_recommendation(mock_features, {
-        "architecture_score": arch,
-        "continuity_score": cont,
-        "breathing_score": brth,
-        "environment_score": env,
-    })
-
-    pos_lines = "\n".join(f"  - {p}" for p in positives) if positives else "  - (none)"
-    neg_lines = "\n".join(f"  - {n}" for n in negatives) if negatives else "  - (none)"
-
-    low_conf_pct = float(score_row["low_confidence_pct"] or 0)
-    low_conf_note = (
-        f"\nNote: breathing rate unavailable for {low_conf_pct:.0f}% of windows "
-        "due to signal quality."
-        if low_conf_pct > 20
-        else ""
-    )
-
-    report = (
-        f"Recovery: {total:.0f}/100\n"
-        f"\n"
-        f"Architecture: {arch:.0f}  Continuity: {cont:.0f}  "
-        f"Breathing: {brth:.0f}  Environment: {env:.0f}\n"
-        f"\n"
-        f"Positive:\n{pos_lines}\n"
-        f"\n"
-        f"Negative:\n{neg_lines}\n"
-        f"\n"
-        f"Recommendation: {recommendation}"
-        f"{low_conf_note}"
-    )
-
-    # Send via ntfy (fire-and-forget; failures are non-fatal)
-    _send_ntfy(report, total, NTFY_SERVER, NTFY_TOPIC)
-
+    if send:
+        if total is None:
+            title, priority = "Basecamp: night recorded, no score", "default"
+        else:
+            title = f"Basecamp Recovery: {total:.0f}/100"
+            priority = "high" if total < 50 else ("default" if total < 75 else "low")
+        notify.push(title, report, tags=["zzz"], priority=priority,
+                    click=notify.app_link("/dashboard"))
     return report
-
-
-def _send_ntfy(body, score, server, topic):
-    try:
-        import requests
-
-        url = f"{server}/{topic}"
-        priority = "high" if score < 50 else ("default" if score < 75 else "low")
-        requests.post(
-            url,
-            data=body.encode("utf-8"),
-            headers={
-                "Title": f"Basecamp Recovery: {score:.0f}/100",
-                "Priority": priority,
-                "Tags": "zzz",
-            },
-            timeout=10,
-        )
-    except Exception:
-        pass  # ntfy is best-effort; network may be unavailable in dev
