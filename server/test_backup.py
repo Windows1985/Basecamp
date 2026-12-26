@@ -1,152 +1,79 @@
-"""
-Tests for server/backup.py.
-All file operations use temporary directories so the real database is untouched.
-"""
+"""Tests for server/backup.py. Run: python server/test_backup.py"""
 import os
-import shutil
 import sqlite3
 import sys
-import tempfile
-from pathlib import Path
+from contextlib import closing
 
-PROJECT_ROOT = os.path.join(os.path.dirname(__file__), "..")
-sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import pytest
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-checks = []
+from server.backup import BACKUP_RETENTION, run_backup
+from server.db import get_connection
 
 
-def check(label, passed):
-    status = "PASS" if passed else "FAIL"
-    print(f"  [{status}] {label}")
-    checks.append(passed)
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "basecamp.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+    return path
 
 
-def _make_valid_db(path: Path) -> None:
-    """Create a minimal valid SQLite database at path."""
-    conn = sqlite3.connect(str(path))
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-    conn.commit()
-    conn.close()
+def _backups(folder):
+    return sorted(folder.glob("basecamp_*.db"))
 
 
-# ---------------------------------------------------------------------------
-# Import backup with a patched DB_PATH so it never touches the real db
-# ---------------------------------------------------------------------------
-import server.config as _cfg
-_tmp_root = tempfile.mkdtemp()
-_fake_db = Path(_tmp_root) / "data" / "basecamp.db"
-_fake_db.parent.mkdir(parents=True)
-_make_valid_db(_fake_db)
-_cfg.DB_PATH = str(_fake_db)
+def test_backup_is_a_readable_copy(source, tmp_path):
+    assert run_backup(str(source), str(tmp_path / "copies"))
+    copy, = _backups(tmp_path / "copies")
+    with closing(sqlite3.connect(copy)) as conn:
+        assert conn.execute("SELECT id FROM t").fetchall() == [(1,)]
 
-from server.backup import run_backup, BACKUP_RETENTION
 
-# ---------------------------------------------------------------------------
-# Test 1: successful backup creates a valid file
-# ---------------------------------------------------------------------------
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp) / "src.db"
-    bdir = Path(tmp) / "backups"
-    _make_valid_db(src)
+def test_default_folder_is_next_to_the_database(source):
+    assert run_backup(str(source))
+    assert len(_backups(source.parent / "backups")) == 1
 
-    result = run_backup(db_path=str(src), backup_dir=str(bdir))
-    check("run_backup returns True on success", result is True)
-    check("backups directory is created", bdir.exists())
 
-    backups = list(bdir.glob("basecamp_*.db"))
-    check("exactly one backup file created", len(backups) == 1)
-
-    # Verify the backup is readable
-    try:
-        conn = sqlite3.connect(str(backups[0]))
-        conn.execute("SELECT 1")
-        conn.close()
-        check("backup is a valid SQLite file", True)
-    except Exception:
-        check("backup is a valid SQLite file", False)
-
-# ---------------------------------------------------------------------------
-# Test 2: backup appears in data/backups/ (default path derivation)
-# ---------------------------------------------------------------------------
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp) / "basecamp.db"
-    _make_valid_db(src)
-    default_bdir = src.parent / "backups"
-
-    result = run_backup(db_path=str(src))
-    check("run_backup with default backup_dir returns True", result is True)
-    check("default backup dir is data/backups/ sibling of db", default_bdir.exists())
-    check("backup file present in default dir", len(list(default_bdir.glob("basecamp_*.db"))) == 1)
-
-# ---------------------------------------------------------------------------
-# Test 3: retention deletes files beyond BACKUP_RETENTION (30)
-# ---------------------------------------------------------------------------
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp) / "basecamp.db"
-    bdir = Path(tmp) / "backups"
-    bdir.mkdir()
-    _make_valid_db(src)
-
-    # Pre-populate with BACKUP_RETENTION old backup stubs
+def test_only_the_newest_backups_are_kept(source, tmp_path):
+    folder = tmp_path / "copies"
+    folder.mkdir()
     for i in range(BACKUP_RETENTION):
-        stub = bdir / f"basecamp_20250101_{i:06d}.db"
-        _make_valid_db(stub)
+        (folder / f"basecamp_20250101_{i:06d}.db").touch()
+    assert run_backup(str(source), str(folder))
+    names = [p.name for p in _backups(folder)]
+    assert len(names) == BACKUP_RETENTION
+    assert "basecamp_20250101_000000.db" not in names
+    assert not names[-1].startswith("basecamp_20250101")
 
-    result = run_backup(db_path=str(src), backup_dir=str(bdir))
-    check("run_backup succeeds with full retention set", result is True)
 
-    remaining = sorted(bdir.glob("basecamp_*.db"))
-    check(
-        f"retention caps backups at {BACKUP_RETENTION}",
-        len(remaining) == BACKUP_RETENTION,
-    )
-    # The oldest stubs should have been deleted; the newest (today's) should survive
-    names = [p.name for p in remaining]
-    check("newest backup is retained", any("202" in n and n > "basecamp_20250101" for n in names))
+def test_missing_source_fails(tmp_path):
+    assert not run_backup(str(tmp_path / "none.db"), str(tmp_path / "copies"))
+    assert not (tmp_path / "copies").exists()
 
-# ---------------------------------------------------------------------------
-# Test 4: corrupted / missing source triggers failure and returns False
-# ---------------------------------------------------------------------------
-with tempfile.TemporaryDirectory() as tmp:
-    missing = Path(tmp) / "nonexistent.db"
-    bdir = Path(tmp) / "backups"
 
-    result = run_backup(db_path=str(missing), backup_dir=str(bdir))
-    check("missing source db returns False", result is False)
-    backups = list(bdir.glob("basecamp_*.db")) if bdir.exists() else []
-    check("no backup file created when source missing", len(backups) == 0)
+def test_corrupt_source_leaves_nothing_behind(tmp_path):
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"this is not sqlite")
+    assert not run_backup(str(bad), str(tmp_path / "copies"))
+    assert list((tmp_path / "copies").iterdir()) == []
 
-# Test 4b: source exists but is not a valid SQLite file
-with tempfile.TemporaryDirectory() as tmp:
-    bad_src = Path(tmp) / "corrupt.db"
-    bad_src.write_bytes(b"this is not sqlite")
-    bdir = Path(tmp) / "backups"
 
-    result = run_backup(db_path=str(bad_src), backup_dir=str(bdir))
-    check("corrupt source db returns False", result is False)
-    leftover = list(bdir.glob("basecamp_*.db")) if bdir.exists() else []
-    check("invalid backup file is cleaned up after validation failure", len(leftover) == 0)
+def test_rows_still_in_the_wal_are_included_and_raw_csi_is_not(db, tmp_path):
+    """A plain file copy misses rows that a running daemon has only in the WAL."""
+    with closing(get_connection(db)) as writer:
+        writer.execute("INSERT INTO sensor_readings (timestamp, co2_ppm) VALUES ('t', 700)")
+        writer.execute("INSERT INTO csi_variance (timestamp, node_id, variance_value) "
+                       "VALUES ('t', 'n', 1)")
+        writer.commit()
+        assert run_backup(db, str(tmp_path / "copies"))
+    copy, = _backups(tmp_path / "copies")
+    with closing(sqlite3.connect(copy)) as conn:
+        assert conn.execute("SELECT co2_ppm FROM sensor_readings").fetchall() == [(700,)]
+        assert conn.execute("SELECT COUNT(*) FROM csi_variance").fetchone() == (0,)
 
-# ---------------------------------------------------------------------------
-# Cleanup temp root
-# ---------------------------------------------------------------------------
-shutil.rmtree(_tmp_root, ignore_errors=True)
 
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-print()
-total = len(checks)
-passed = sum(checks)
-print(f"  {passed}/{total} checks passed.")
-print()
-if all(checks):
-    print("All checks passed.")
-    sys.exit(0)
-else:
-    print("One or more checks FAILED.")
-    sys.exit(1)
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

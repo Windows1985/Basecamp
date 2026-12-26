@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["pipeline", "server", "tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["analysis", "notebooks", "hardware"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+# E402: scripts put the project root on sys.path before they import from it
+# B905: zip(strict=) adds noise where both sides are built together
+ignore = ["E402", "B905"]

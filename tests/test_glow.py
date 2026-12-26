@@ -3,7 +3,6 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import pytest
 from server.glow import score_to_color, GlowLED, _COLOR_GREEN, _COLOR_AMBER, _COLOR_RED, _COLOR_OFF
 
 
@@ -48,9 +47,14 @@ class TestGlowLED:
         assert self.led._current == _COLOR_OFF
         assert self.led._on is False
 
-    def test_wake_without_score_defaults_to_green(self):
+    def test_wake_without_score_stays_dark(self):
         self.led.wake()
         assert self.led._on is True
+        assert self.led._current == _COLOR_OFF
+
+    def test_score_arriving_later_lights_the_led(self):
+        self.led.wake()
+        self.led.set_score(80)
         assert self.led._current == _COLOR_GREEN
 
     def test_wake_with_high_score_is_green(self):
