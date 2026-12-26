@@ -6,12 +6,33 @@ Step-by-step guide for building, configuring, and flashing both ESP32-S3 nodes.
 
 ---
 
+## Check this first: the firmware has to send UDP
+
+`server/csi_ingest.py` expects each node to do three things:
+
+1. read its settings from the NVS namespace `csi_cfg` (`wifi_ssid`, `wifi_pass`, `udp_ip`,
+   `udp_port`, `node_id`), which `provision.py` writes;
+2. generate traffic to the access point at about 100 packets a second, because CSI is measured
+   on received packets;
+3. send every CSI frame as one UDP datagram holding a CSV line with the values in square
+   brackets, `[imag real imag real ...]`, as ESP32-CSI-Tool prints them.
+
+The upstream ESP32-CSI-Tool prints that line to the serial port. As far as is known it neither
+sends it over UDP nor reads the NVS keys above, and its build is not named
+`esp32-csi-node.bin`. So the steps below need a patched `active_sta`, which is not in this
+repository. Nothing here has been run on real nodes yet. Confirm it with one node (step 7)
+before you build the second.
+
+Without CSI the rest still works: a night is then scored on the bedroom and the microphone as far
+as they cover enough of the score.
+
+---
+
 ## 0. Prerequisites
 
 - ESP32-S3-DevKitC-1 N16R8 × 2
 - USB-C cable connected to your Windows machine
-- Pi's static IP address reserved in your router's DHCP settings before starting — you need this for the UDP target config
-- `RuView-24` dedicated 2.4GHz legacy SSID active on the ASUS RT-BE router
+- The Pi set up with `pi_setup.sh`, which starts the access point `Basecamp-Node`. The nodes join it and send to `192.168.4.1`; its password is `BASECAMP_AP_PASSWORD` in `basecamp.env` on the Pi
 
 ---
 
@@ -71,7 +92,7 @@ Navigate with arrow keys, Enter to select, Q to quit and save. Set the following
 ### ESP32 CSI Tool Config
 | Setting | Value |
 |---------|-------|
-| WiFi SSID | `RuView-24` |
+| WiFi SSID | `Basecamp-Node` |
 | WiFi Password | your password |
 
 > **Note:** SSID and password in menuconfig are compile-time fallbacks only — provision.py overrides them at runtime via NVS. You still need to set them here so the firmware has a fallback if NVS is blank.
@@ -156,19 +177,19 @@ Expected output after boot:
 
 ```
 ESP32-S3 CSI Node -- Node ID: 1
-WiFi STA initialized, connecting to SSID: RuView-24
+WiFi STA initialized, connecting to SSID: Basecamp-Node
 Connected to WiFi
-CSI streaming active -> 192.168.1.100:5500
+CSI streaming active -> 192.168.4.1:5500
 ```
 
 If you see `WiFi connecting...` looping:
-- Verify `RuView-24` is broadcasting (check router admin page)
+- Verify `Basecamp-Node` is broadcasting (on the Pi: `systemctl status hostapd`)
 - Verify the password in menuconfig is correct
 - Verify the SSID is 2.4GHz only — the S3 cannot connect to 5GHz or WiFi 6/7 BSSes
 
 Exit monitor with `Ctrl+]`.
 
-On the Pi, verify packets are arriving:
+On the Pi, stop the service that holds the port (`sudo systemctl stop basecamp-csi`) and verify packets are arriving:
 
 ```bash
 timeout 10 python3 -c "
@@ -206,22 +227,20 @@ UDP port, WiFi credentials) to the NVS partition without reflashing the firmware
 python firmware/provision.py \
     --port COM7 \
     --node-id 1 \
-    --ssid RuView-24 \
-    --password YOUR_PASSWORD \
-    --target-ip 192.168.1.100 \
-    --target-port 5500
+    --password YOUR_PASSWORD
 ```
 
-Replace `COM7`, `YOUR_PASSWORD`, and `192.168.1.100` with your actual values.
+Replace `COM7` and `YOUR_PASSWORD` with your actual values. Run on the Pi itself, the password is read from `basecamp.env`.
 
 | Flag | What it does |
 |------|-------------|
 | `--port` | Serial port connected to the ESP32 |
 | `--node-id` | Node ID written to NVS (1 = left bedside, 2 = right ledge) |
-| `--ssid` | WiFi SSID written to NVS (overrides compiled-in default) |
+| `--ssid` | WiFi SSID written to NVS (default `Basecamp-Node`) |
 | `--password` | WiFi password written to NVS |
-| `--target-ip` | Pi IP address the node streams CSI data to |
+| `--target-ip` | Pi IP address the node streams CSI data to (default `192.168.4.1`) |
 | `--target-port` | UDP port (default 5500, matches `server/config.py`) |
+| `--dry-run` | Build the NVS image without writing it |
 
 The device **does not** need to be in download mode for an NVS-only flash.
 
@@ -229,24 +248,10 @@ After provisioning, power-cycle the ESP32 and confirm the serial monitor shows:
 
 ```
 ESP32-S3 CSI Node -- Node ID: 1
-WiFi STA initialized, connecting to SSID: RuView-24
+WiFi STA initialized, connecting to SSID: Basecamp-Node
 Connected to WiFi
-CSI streaming active -> 192.168.1.100:5500
+CSI streaming active -> 192.168.4.1:5500
 ```
-
-> **Cate School variant (Pi hotspot)**
->
-> At Cate School, the Pi acts as an access point on `10.42.0.1`.
-> Use this provision command instead:
-> ```bash
-> python firmware/provision.py \
->     --port COM7 \
->     --node-id 1 \
->     --ssid Basecamp-Pi \
->     --password YOUR_PASSWORD \
->     --target-ip 10.42.0.1 \
->     --target-port 5500
-> ```
 
 ---
 
@@ -267,10 +272,7 @@ Then provision Node 2 (no download mode needed):
 python firmware/provision.py \
     --port COM8 \
     --node-id 2 \
-    --ssid RuView-24 \
-    --password YOUR_PASSWORD \
-    --target-ip 192.168.1.100 \
-    --target-port 5500
+    --password YOUR_PASSWORD
 ```
 
 Power-cycle Node 2 and confirm the serial monitor shows `Node ID: 2` and the correct target IP.
@@ -281,7 +283,7 @@ Place Node 2 on the right ledge at mattress height. Route the 3–5m USB-C cable
 
 ## 9. Verify Both Nodes Simultaneously
 
-With both nodes powered and connected to `RuView-24`, verify two distinct source IPs are streaming to the Pi:
+With both nodes powered and connected to `Basecamp-Node`, verify two distinct source IPs are streaming to the Pi:
 
 ```bash
 timeout 15 python3 -c "
@@ -304,7 +306,7 @@ print(f'Total sources: {len(sources)}')
 "
 ```
 
-Expected: two IPs, each with ~20 packets. If only one IP appears, the second node is not connecting to `RuView-24` — check its serial output.
+Expected: two IPs, each with several hundred packets in 10 seconds (about 100 a second). If only one IP appears, the second node is not connecting to `Basecamp-Node` — check its serial output.
 
 ---
 
@@ -325,7 +327,7 @@ python -m esptool --chip esp32s3 --port COM7 --baud 460800 ^
 pause
 ```
 
-**flash_node2.bat** — identical, points to Node 2 build directory (rebuild after changing Node ID to 2 in menuconfig).
+**flash_node2.bat** is identical apart from the COM port. The node ID comes from `provision.py`, not from the build.
 
 ---
 
@@ -335,9 +337,9 @@ pause
 |---------|-------------|-----|
 | `A fatal error occurred: Failed to connect` | Not in download mode | Hold BOOT, press RESET, release BOOT, retry immediately |
 | `No serial port found` | Wrong COM port or driver missing | Device Manager → check CP210x or CH340 driver is installed |
-| `WiFi connecting...` loop | Wrong SSID/password, or 5GHz band | Verify RuView-24 is 2.4GHz legacy; check password in menuconfig |
-| No UDP packets on Pi | Wrong UDP target IP, firewall | Verify Pi's IP matches menuconfig; check `ufw status` on Pi |
-| Packets from only 1 node | Node 2 not connected | Check Node 2 serial output; verify Node ID was changed and reflashed |
+| `WiFi connecting...` loop | Wrong SSID/password, or 5GHz band | Compare the password with `basecamp.env` on the Pi and provision again |
+| No UDP packets on Pi | Wrong UDP target IP, firewall | Provision with target `192.168.4.1`; check `ufw status` on Pi |
+| Packets from only 1 node | Node 2 not connected | Check Node 2's serial output; provision it with `--node-id 2` |
 | CSI data looks wrong / all zeros | FreeRTOS tick rate at default 100Hz | Set to 1000Hz in menuconfig, rebuild |
 | `--flash-size detect` shows 4MB | Wrong flash size flag | Use `--flash-size 16MB` explicitly for N16R8 |
 | Node ID in serial output is wrong | provision.py not run yet or NVS not picked up | Run provision.py, power-cycle, check serial output |

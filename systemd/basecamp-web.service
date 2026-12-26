@@ -1,0 +1,15 @@
+[Unit]
+Description=Basecamp web app (log form, API, dashboard)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/basecamp
+ExecStart=/home/pi/basecamp/venv/bin/python3 morning/app.py
+ExecStopPost=-/home/pi/basecamp/venv/bin/python3 server/crash_notify.py %n
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
