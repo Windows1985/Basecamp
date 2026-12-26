@@ -50,7 +50,7 @@ cd dashboard && npm run lint && npm test && npm run build
 3. `server/audio.py`: records 30 s chunks from the INMP441, classifies them as silence/ambient/snore, saves Opus files, writes `audio_chunks`
 4. `server/csi_ingest.py`: receives CSI over UDP from the two ESP32-S3 nodes and writes 20 Hz `csi_variance`; `pipeline/csi.py` turns that into 30 s `csi_readings` in the morning
 5. `server/sleepmode.py`: state machine that owns `sleep_sessions`, the touchscreen (`server/screen.py`) and the glow LED, and spawns `pipeline/batch.py` when the night ends
-6. `pipeline/batch.py`: morning orchestrator: backup, calibration, CSI and features, staging, score and trends, attribution, anomaly, report, then retraining and pruning
+6. `pipeline/batch.py`: morning orchestrator: backup, calibration, CSI and features, staging, score, trends and attribution, anomaly, report, then retraining and pruning
 7. `morning/app.py`: Flask API, log form and built dashboard
 
 Shared helpers: `server/timeutil.py` (UTC storage, local display, `night_date`), `server/notify.py` (ntfy), `server/daemon.py` (logging, shutdown, heartbeat and watchdog), `server/sessions.py` (session queries).
