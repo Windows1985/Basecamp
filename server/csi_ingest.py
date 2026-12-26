@@ -1,10 +1,9 @@
 """
 CSI live ingestion daemon -- overnight path.
 
-Receives raw CSI packets from both ESP32 nodes over UDP, reduces each one to its
-cross-subcarrier amplitude variance, averages those into 20 Hz bins and appends
-the bins to the csi_variance table. pipeline/csi.py turns them into breathing and
-movement in the morning.
+Receives raw CSI packets from the ESP32 nodes over UDP, reduces each one to four numbers
+(pipeline/csi_signal.py), averages those into 20 Hz bins and appends the bins to the
+csi_signals table. pipeline/csi.py turns them into breathing and movement in the morning.
 
 In MOCK_HARDWARE mode it generates synthetic CSI with the generator the tests use.
 
@@ -15,18 +14,23 @@ Usage
 """
 import os
 import socket
+import struct
 import sys
 import time
 from datetime import timedelta
+from typing import NamedTuple
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from pipeline.csi_synthetic import (
-    compute_subcarrier_variance,
-    csi_to_variance_signal,
-    generate_synthetic_csi,
+from pipeline.csi_signal import (
+    N_SUBCARRIERS,
+    SIGNAL_NAMES,
+    downsample,
+    gain_db,
+    packet_signals,
 )
+from pipeline.csi_synthetic import generate_synthetic_csi
 from server.config import CSI_UDP_HOST, CSI_UDP_PORT, DB_PATH, MOCK_HARDWARE
 from server.daemon import Heartbeat, on_shutdown, setup_logging
 from server.db import connect, init_db
@@ -39,9 +43,16 @@ DOWNSAMPLE_RATE = 20       # sample rate stored in the database (Hz)
 FLUSH_SECONDS = 1.0        # how often finished bins are written
 NODE_SILENT_SECONDS = 60   # warn when a node that was sending goes quiet
 
-N_SUBCARRIERS = 56
+RATE_SECONDS = 10          # packet rate and signal strength in the heartbeat average over this
+
+# csi_packet_t in firmware/csi_node/main/packet.h: magic, version, node, rssi, AGC gain,
+# FFT gain, 3 reserved bytes, sequence number, then imaginary and real part per subcarrier
+PACKET = struct.Struct(f"<4sBBbBb3xI{2 * N_SUBCARRIERS}s")
+PACKET_MAGIC = b"BCSI"
+PACKET_VERSION = 1
+
 MOCK_BREATH_BPM = 14.0
-MOCK_NODES = ["node_01", "node_02"]
+MOCK_NODES = ["node_1", "node_2"]
 MOCK_CHUNK_SECONDS = 30
 
 _shutdown = False
@@ -49,40 +60,31 @@ _shutdown = False
 
 # ── Packet parser ─────────────────────────────────────────────────────────────
 
-def _parse_csv_line(line_str):
-    """
-    Parse an ESP32-CSI-Tool CSV line.
-
-    Format: ...,[imag0,real0,imag1,real1,...], separated by commas or spaces.
-    """
-    start, end = line_str.find("["), line_str.rfind("]")
-    if start == -1 or end == -1:
-        raise ValueError("No bracket-delimited CSI field found")
-    values = np.array(line_str[start + 1:end].replace(",", " ").split(), dtype=np.int64)
-    if len(values) < 2 or len(values) % 2:
-        raise ValueError(f"Unexpected value count: {len(values)}")
-    return values[1::2] + 1j * values[0::2]
+class CsiPacket(NamedTuple):
+    node_id: str
+    rssi: int            # dBm
+    gain: float          # dB
+    sequence: int
+    csi: np.ndarray      # complex, [N_SUBCARRIERS]
 
 
-def parse_csi_packet(raw_data, node_hint="unknown"):
-    """
-    Parse a raw CSI packet (bytes or str) into a complex array [n_subcarriers].
-
-    Returns None if it is malformed.
-    """
-    text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
-    try:
-        return _parse_csv_line(text)
-    except ValueError as exc:
-        logger.debug("Bad packet from %s: %s", node_hint, exc)
+def parse_csi_packet(raw):
+    """Read one datagram from a node. Returns None if it is not one of ours."""
+    if len(raw) != PACKET.size:
         return None
+    magic, version, node, rssi, agc, fft, sequence, values = PACKET.unpack(raw)
+    if magic != PACKET_MAGIC or version != PACKET_VERSION:
+        return None
+    values = np.frombuffer(values, dtype=np.int8).astype(float)
+    return CsiPacket(f"node_{node}", rssi, gain_db(agc, fft), sequence,
+                     values[1::2] + 1j * values[0::2])
 
 
 # ── Binning ───────────────────────────────────────────────────────────────────
 
-class VarianceBinner:
+class SignalBinner:
     """
-    Averages per-packet variance into fixed 1/DOWNSAMPLE_RATE s bins of wall time.
+    Averages per-packet signals into fixed 1/DOWNSAMPLE_RATE s bins of wall time.
 
     Binning by arrival time instead of counting packets keeps the signal aligned
     with the clock when packets are lost or a node sends slightly off 100 Hz.
@@ -92,10 +94,10 @@ class VarianceBinner:
         self._rate = rate
         self._bins = {}   # (node_id, bin index) -> [sum, count]
 
-    def add(self, node_id, when, variance):
+    def add(self, node_id, when, signals):
         """when: Unix seconds."""
         total = self._bins.setdefault((node_id, int(when * self._rate)), [0.0, 0])
-        total[0] += variance
+        total[0] = total[0] + signals
         total[1] += 1
 
     def flush(self, before):
@@ -105,18 +107,48 @@ class VarianceBinner:
         rows = []
         for node_id, index in done:
             total, count = self._bins.pop((node_id, index))
-            rows.append((from_unix(index / self._rate).isoformat(), node_id, total / count))
+            rows.append((from_unix(index / self._rate).isoformat(), node_id,
+                         *(total / count).tolist()))
         return rows
 
 
-def _write_variance_batch(db_path, rows):
-    """Insert (timestamp, node_id, variance_value) rows into csi_variance."""
+class LinkStatus:
+    """Packets per second, losses and signal strength per node, for /health and the log."""
+
+    def __init__(self):
+        self._nodes = {}     # node_id -> [packets, sum of rssi, first and last sequence]
+        self._since = time.time()
+        self.summary = "no CSI packets"
+
+    def add(self, packet):
+        node = self._nodes.setdefault(packet.node_id, [0, 0, packet.sequence, 0])
+        node[0] += 1
+        node[1] += packet.rssi
+        node[3] = packet.sequence
+
+    def update(self, now):
+        """Renew the summary once there is enough to average over."""
+        elapsed = now - self._since
+        if elapsed < RATE_SECONDS:
+            return
+        self.summary = ", ".join(
+            f"{node}: {count / elapsed:.0f}/s"
+            f"{f' ({lost:.0%} lost)' if lost >= 0.01 else ''} {rssi / count:.0f} dBm"
+            for node, (count, rssi, first, last) in sorted(self._nodes.items())
+            for lost in [max(0.0, 1 - count / max(last - first + 1, 1))]
+        ) or "no CSI packets"
+        self._nodes, self._since = {}, now
+
+
+def _write_signals(db_path, rows):
+    """Insert (timestamp, node_id, *signals) rows into csi_signals."""
     if not rows:
         return
     try:
         with connect(db_path) as conn:
             conn.executemany(
-                "INSERT INTO csi_variance (timestamp, node_id, variance_value) VALUES (?, ?, ?)",
+                f"INSERT INTO csi_signals (timestamp, node_id, {', '.join(SIGNAL_NAMES)}) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 rows,
             )
     except Exception as exc:
@@ -126,7 +158,7 @@ def _write_variance_batch(db_path, rows):
 # ── Real hardware path ────────────────────────────────────────────────────────
 
 def _run_live(db_path, heartbeat):
-    """Receive UDP packets from the ESP32 nodes and write their variance to the DB."""
+    """Receive UDP packets from the ESP32 nodes and write their signals to the DB."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # Room for a few seconds of packets while a database write holds things up
@@ -135,7 +167,8 @@ def _run_live(db_path, heartbeat):
     sock.settimeout(1.0)
     logger.info("Listening on UDP %s:%d", CSI_UDP_HOST, CSI_UDP_PORT)
 
-    binner = VarianceBinner()
+    binner = SignalBinner()
+    link = LinkStatus()
     last_seen = {}     # node_id -> Unix time of its last good packet
     silent = set()
     malformed = 0
@@ -154,33 +187,35 @@ def _run_live(db_path, heartbeat):
 
             now = time.time()
             if raw:
-                node_id = f"node_{addr[0].replace('.', '_')}"
-                csi = parse_csi_packet(raw, node_hint=node_id)
-                if csi is None:
+                packet = parse_csi_packet(raw)
+                signals = packet_signals(packet.csi, packet.gain) if packet else None
+                if signals is None or not np.isfinite(signals).all():
                     malformed += 1
                     if malformed in (1, 100) or malformed % 10000 == 0:
-                        logger.warning("%d malformed packets so far (last from %s)",
-                                       malformed, node_id)
+                        logger.warning("%d unusable packets so far (last from %s, %d bytes)",
+                                       malformed, addr[0], len(raw))
                 else:
+                    node_id = packet.node_id
                     if node_id not in last_seen:
-                        logger.info("Receiving from %s (%d subcarriers)", node_id, len(csi))
+                        logger.info("Receiving from %s at %s", node_id, addr[0])
                     elif node_id in silent:
                         logger.info("%s is sending again", node_id)
                         silent.discard(node_id)
                     last_seen[node_id] = now
-                    binner.add(node_id, now, compute_subcarrier_variance(csi[:N_SUBCARRIERS]))
+                    link.add(packet)
+                    binner.add(node_id, now, signals)
 
             if now >= next_flush:
                 next_flush = now + FLUSH_SECONDS
-                _write_variance_batch(db_path, binner.flush(now))
+                _write_signals(db_path, binner.flush(now))
                 for node_id, seen in last_seen.items():
                     if now - seen > NODE_SILENT_SECONDS and node_id not in silent:
                         logger.warning("No packets from %s for %ds", node_id, NODE_SILENT_SECONDS)
                         silent.add(node_id)
-            active = len(last_seen) - len(silent)
-            heartbeat.beat(f"{active} node(s) sending" if active else "no CSI packets")
+            link.update(now)
+            heartbeat.beat(link.summary)
     finally:
-        _write_variance_batch(db_path, binner.flush(time.time() + 1))
+        _write_signals(db_path, binner.flush(time.time() + 1))
         sock.close()
 
 
@@ -202,20 +237,20 @@ def _run_mock(db_path, heartbeat=None, run_seconds=None, realtime=True):
         rows = []
         chunk_start = start + timedelta(seconds=elapsed)
         for node_id in MOCK_NODES:
-            csi, _ = generate_synthetic_csi(
+            csi, truth = generate_synthetic_csi(
                 duration_seconds=MOCK_CHUNK_SECONDS,
                 breathing_rate_bpm=MOCK_BREATH_BPM + rng.uniform(-0.5, 0.5),
                 packet_rate=PACKET_RATE,
-                n_subcarriers=N_SUBCARRIERS,
                 rng_seed=int(rng.integers(0, 2**32)),
             )
-            variance = csi_to_variance_signal(csi, DOWNSAMPLE_RATE, PACKET_RATE)
+            signals = downsample(packet_signals(csi, truth["gain_db"]),
+                                 PACKET_RATE // DOWNSAMPLE_RATE)
             rows += [
                 ((chunk_start + timedelta(seconds=i / DOWNSAMPLE_RATE)).isoformat(),
-                 node_id, float(v))
-                for i, v in enumerate(variance)
+                 node_id, *row)
+                for i, row in enumerate(signals.tolist())
             ]
-        _write_variance_batch(db_path, rows)
+        _write_signals(db_path, rows)
         elapsed += MOCK_CHUNK_SECONDS
 
         deadline = time.monotonic() + (MOCK_CHUNK_SECONDS if realtime else 0)

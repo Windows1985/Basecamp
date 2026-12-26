@@ -32,7 +32,7 @@ DASHBOARD_DIST = "dashboard/dist"
 # True generates synthetic data everywhere. pi_setup.sh turns it off on the Pi.
 MOCK_HARDWARE = True
 
-# CSI UDP -- must match the target port flashed by firmware/provision.py
+# CSI UDP -- the nodes send here; firmware/flash.py uses the same port
 CSI_UDP_PORT = 5500
 CSI_UDP_HOST = "0.0.0.0"
 
@@ -155,7 +155,7 @@ STAGING_MIN_NIGHTS_ML = 14
 # Retention -- raw signals are large, derived nightly results are kept forever
 # ---------------------------------------------------------------------------
 AUDIO_RETENTION_DAYS = 7
-CSI_RAW_RETENTION_DAYS = 7    # csi_variance: ~1.1 million rows a night; not backed up
+CSI_RAW_RETENTION_DAYS = 7    # csi_signals: ~1.1 million rows a night; not backed up
 RADAR_RETENTION_DAYS = 60
 BACKUP_RETENTION = 14
 

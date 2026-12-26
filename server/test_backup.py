@@ -65,14 +65,14 @@ def test_rows_still_in_the_wal_are_included_and_raw_csi_is_not(db, tmp_path):
     """A plain file copy misses rows that a running daemon has only in the WAL."""
     with closing(get_connection(db)) as writer:
         writer.execute("INSERT INTO sensor_readings (timestamp, co2_ppm) VALUES ('t', 700)")
-        writer.execute("INSERT INTO csi_variance (timestamp, node_id, variance_value) "
-                       "VALUES ('t', 'n', 1)")
+        writer.execute("INSERT INTO csi_signals (timestamp, node_id, level, shape1, shape2, "
+                       "shape3) VALUES ('t', 'n', 1, 1, 1, 1)")
         writer.commit()
         assert run_backup(db, str(tmp_path / "copies"))
     copy, = _backups(tmp_path / "copies")
     with closing(sqlite3.connect(copy)) as conn:
         assert conn.execute("SELECT co2_ppm FROM sensor_readings").fetchall() == [(700,)]
-        assert conn.execute("SELECT COUNT(*) FROM csi_variance").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM csi_signals").fetchone() == (0,)
 
 
 if __name__ == "__main__":

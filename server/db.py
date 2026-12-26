@@ -9,8 +9,6 @@ _SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.
 _ADDED_COLUMNS = [
     ("radar_events", "pi_timestamp", "REAL"),
     ("audio_chunks", "pi_timestamp", "REAL"),
-    ("csi_variance", "pi_timestamp", "REAL"),
-    ("csi_variance", "signal_quality", "REAL"),
     ("csi_readings", "signal_quality", "REAL"),
     ("recovery_scores", "low_confidence_pct", "REAL"),
     ("sensor_readings", "max_lux", "REAL"),

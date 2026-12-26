@@ -1,4 +1,4 @@
-"""Files that only take effect on the Pi: provisioning, setup script and services."""
+"""Files that only take effect on the Pi: node settings, setup script and services."""
 import configparser
 import csv
 import importlib.util
@@ -14,15 +14,15 @@ ROOT = Path(__file__).parent.parent
 UNITS = sorted((ROOT / "systemd").iterdir())
 
 
-def _provision():
-    spec = importlib.util.spec_from_file_location("provision", ROOT / "firmware/provision.py")
+def _flash():
+    spec = importlib.util.spec_from_file_location("flash", ROOT / "firmware/flash.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 def test_password_with_commas_and_quotes_survives():
-    text = _provision().build_nvs_csv("Net, 1", 'a,b"c d', "192.168.4.1", 5500, 2)
+    text = _flash().build_nvs_csv("Net, 1", 'a,b"c d', "192.168.4.1", 5500, 2)
     values = {row[0]: row[3] for row in csv.reader(io.StringIO(text))}
     assert values["wifi_ssid"] == "Net, 1" and values["wifi_pass"] == 'a,b"c d'
     assert values["node_id"] == "2"
@@ -31,11 +31,12 @@ def test_password_with_commas_and_quotes_survives():
 def test_password_is_read_from_the_settings_file(tmp_path):
     path = tmp_path / "basecamp.env"
     path.write_text("BASECAMP_MOCK_HARDWARE=false\nBASECAMP_AP_PASSWORD=secret=1\n")
-    assert _provision().saved_password(path) == "secret=1"
-    assert _provision().saved_password(tmp_path / "none") is None
+    assert _flash().saved_password(path) == "secret=1"
+    assert _flash().saved_password(tmp_path / "none") is None
 
 
-@pytest.mark.parametrize("script", ["pi_setup.sh", "server/startup.sh", "firmware/flash.sh"])
+@pytest.mark.parametrize("script", [
+    "pi_setup.sh", "server/startup.sh", "firmware/csi_node/build.sh"])
 def test_shell_scripts_parse(script):
     assert b"\r" not in (ROOT / script).read_bytes()
     subprocess.run(["bash", "-n", ROOT / script], check=True)

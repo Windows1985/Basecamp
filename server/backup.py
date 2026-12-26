@@ -24,7 +24,8 @@ from server.daemon import setup_logging
 log = setup_logging("backup")
 
 
-_SKIP_ROWS_OF = ("csi_variance",)
+# Raw CSI is large and only needed until the morning. csi_variance: databases before v5 nodes
+_SKIP_ROWS_OF = ("csi_signals", "csi_variance")
 
 
 def _copy(src: Path, dest: Path) -> None:

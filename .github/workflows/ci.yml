@@ -16,15 +16,23 @@ jobs:
         # Raspberry Pi OS Bookworm and Trixie
         python-version: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
-      - run: shellcheck pi_setup.sh server/startup.sh firmware/flash.sh
+      - run: shellcheck pi_setup.sh server/startup.sh firmware/csi_node/build.sh
       - run: python -m pytest
+
+  firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v7
+      - run: . "$IDF_PATH/export.sh" && firmware/csi_node/build.sh
+        shell: bash
 
   dashboard:
     runs-on: ubuntu-latest
@@ -32,8 +40,8 @@ jobs:
       run:
         working-directory: dashboard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

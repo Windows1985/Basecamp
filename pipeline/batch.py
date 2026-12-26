@@ -73,7 +73,7 @@ def _delete_old_rows(db_path, table, days):
 
 def _step_prune(db_path):
     """Drop raw data past its retention. Features, stages and scores are kept forever."""
-    csi = _delete_old_rows(db_path, "csi_variance", config.CSI_RAW_RETENTION_DAYS)
+    csi = _delete_old_rows(db_path, "csi_signals", config.CSI_RAW_RETENTION_DAYS)
     radar = _delete_old_rows(db_path, "radar_events", config.RADAR_RETENTION_DAYS)
 
     cutoff = utcnow() - timedelta(days=config.AUDIO_RETENTION_DAYS)
