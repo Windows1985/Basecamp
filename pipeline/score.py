@@ -31,12 +31,13 @@ def _clamp(value, lo=0.0, hi=1.0):
 
 
 def _co2_score(peak):
+    # 0.75, where attribution turns from "helped" to "hurt", is at the 1000 ppm target
     if peak <= 800:
         return 1.0
     if peak <= 1000:
-        return 1.0 - (peak - 800) / 200 * 0.3
+        return 1.0 - (peak - 800) / 200 * 0.25
     if peak <= 1500:
-        return 0.7 - (peak - 1000) / 500 * 0.4
+        return 0.75 - (peak - 1000) / 500 * 0.45
     return max(0.0, 0.3 - (peak - 1500) / 1000 * 0.3)
 
 

@@ -89,8 +89,9 @@ def _environment_features(rows, bed_entry, bed_exit):
     temperature = _stat(np.mean, _column(rows, "temperature"))
     features["mean_temperature"] = temperature
     if temperature is not None:
-        # Best at 18-20 °C; falls to 0 four degrees away from 19
-        features["temperature_optimality"] = max(0.0, 1.0 - abs(temperature - 19.0) / 4.0)
+        # Best at 18-20 °C; falls to 0 three degrees outside that range
+        outside = max(0.0, abs(temperature - 19.0) - 1.0)
+        features["temperature_optimality"] = max(0.0, 1.0 - outside / 3.0)
 
     features["mean_humidity"] = _stat(np.mean, _column(rows, "humidity"))
     voc = _column(rows, "voc_index")

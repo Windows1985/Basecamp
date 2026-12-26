@@ -4,6 +4,7 @@ import pytest
 
 from pipeline.anomaly import detect_anomaly
 from pipeline.attribution import generate_attribution
+from pipeline.features import _environment_features
 from pipeline.insights import compute_insights
 from pipeline.score import calculate_recovery_score
 from server.config import INSIGHTS_MIN_NIGHTS
@@ -55,6 +56,33 @@ def test_good_values_are_positives_and_bad_ones_negatives(db, add_night):
     assert "Deep sleep was low at 5% of sleep (target: 20%)" == negatives[0]
     assert any("CO2 peaked at 2000ppm" in text for text in negatives)
     assert not any("CO2" in text or "Deep" in text for text in positives)
+
+
+@pytest.mark.parametrize("within_target, bad", [
+    ({"peak_co2": 999}, {"peak_co2": 1100}),
+    ({"temperature": 20.0}, {"temperature": 22.0}),
+    ({"temperature": 18.0}, {"temperature": 16.0}),
+    ({"sleep_onset_latency_minutes": 19}, {"sleep_onset_latency_minutes": 45}),
+    ({"total_sleep_duration_hours": 7.5}, {"total_sleep_duration_hours": 4.5}),
+    ({"rem_proportion": 0.25}, {"rem_proportion": 0.05}),
+])
+def test_a_value_within_its_stated_target_never_hurts(db, add_night, within_target, bad):
+    night = add_night(0)
+
+    def negatives(change):
+        change = dict(change)
+        if "temperature" in change:
+            rows = [{"timestamp": "2026-01-02T03:00:00", "temperature": change.pop("temperature"),
+                     "humidity": 50.0, "co2_ppm": 750, "voc_index": 100, "light_lux": 0.0,
+                     "max_lux": 0.0}]
+            measured = _environment_features(rows, "2026-01-01T22:00:00", "2026-01-02T06:00:00")
+            change = {k: measured[k] for k in ("mean_temperature", "temperature_optimality")}
+        features = {**GOOD, **change}
+        scores = calculate_recovery_score(features, night, db)
+        return [t for t in generate_attribution(night, features, scores, db)[1] if "target" in t]
+
+    assert not negatives(within_target)
+    assert negatives(bad)
 
 
 def test_attribution_only_mentions_what_was_measured(db, add_night):

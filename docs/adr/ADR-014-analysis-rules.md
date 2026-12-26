@@ -11,7 +11,7 @@ The analysis steps contained rules that were wrong by construction, whatever the
 
 **Duration.** Sleep duration is time asleep when stages exist, not time in bed.
 
-**Attribution.** A factor contributes 100 x weight x share x (subscore - 0.75) points. The sign follows from the number, so "helped" and "hurt" cannot contradict the text.
+**Attribution.** A factor contributes 100 x weight x share x (subscore - 0.75) points. The sign follows from the number, so "helped" and "hurt" cannot contradict the text. A value inside its stated target never counts against the night: temperature costs nothing between 18 and 20 °C, and CO2 passes 0.75 at 1000 ppm.
 
 **Anomalies.** A night is compared with earlier nights and never with itself. From 7 nights, a robust z-score above 3.5 per score flags it. From 60 nights, an Isolation Forest also looks for unusual combinations. The forest is fitted on demand, which is cheap at this size, so there is no model file to go stale.
 
