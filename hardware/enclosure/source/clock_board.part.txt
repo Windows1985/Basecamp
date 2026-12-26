@@ -1,0 +1,17 @@
+partdown 3
+part "Clock board" {
+  mass 5 g
+  color "#20242B"
+  bought
+  designation "DS3231 clock board with STEMMA QT sockets (Adafruit 5188) and CR1220 cell"
+  // Upright, long side along Y. The cable sockets look toward +X, the cell toward -X.
+  sketch plan on yz { outline = rect(25.4 mm, 17.78 mm, center: [0, 8.89 mm], corner: 2.5 mm) - repeat(circle(d: 2.5 mm), at: [[-10.16 mm, 2.54 mm], [10.16 mm, 2.54 mm], [-10.16 mm, 15.24 mm], [10.16 mm, 15.24 mm]]) }
+  board = extrude(plan, 1.6 mm)
+  sketch socket_plan on board.right { sockets = rect(5 mm, 6 mm, center: [10.2 mm, 8.89 mm]) + rect(5 mm, 6 mm, center: [-10.2 mm, 8.89 mm]) }
+  sockets = extrude(socket_plan, 3 mm)
+  color sockets "#D9D4C6"
+  sketch cell_plan on board.left { cell = circle(d: 13 mm, center: [0, 9.9 mm]) }
+  cell = extrude(cell_plan, 4.7 mm)
+  color cell "#B4B8BD"
+  frame foot = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

@@ -1,0 +1,16 @@
+partdown 3
+assembly "Basecamp enclosures" {
+  use unit = assembly("unit.asm")
+  use puck = assembly("puck.asm")
+  use node_1 = assembly("node.asm")
+  use node_2 = assembly("node.asm")
+  joint unit_place = fixed(world, unit.base.origin, same_way: true)
+  // The four pieces stand side by side here. In the room, the puck lies beside the unit,
+  // and the two nodes go to the far side of the bed.
+  frame puck_spot = place(origin: [88 mm, -21 mm, 0], z: [0, 0, 1])
+  frame node_spot_1 = place(origin: [160 mm, -20 mm, 0], z: [0, 0, 1])
+  frame node_spot_2 = place(origin: [215 mm, -20 mm, 0], z: [0, 0, 1])
+  joint puck_place = fixed(puck_spot, puck.foot.o, same_way: true)
+  joint node_place_1 = fixed(node_spot_1, node_1.carrier.o, same_way: true)
+  joint node_place_2 = fixed(node_spot_2, node_2.carrier.o, same_way: true)
+}

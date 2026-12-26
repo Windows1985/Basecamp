@@ -1,7 +1,7 @@
 ﻿# ADR-011: Enclosure Design Decisions
 
 **Date:** 2026-06-10
-**Status:** Accepted
+**Status:** Superseded by ADR-016 (enclosure v6)
 
 ## Context
 

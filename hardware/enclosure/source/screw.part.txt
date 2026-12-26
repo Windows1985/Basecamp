@@ -1,0 +1,17 @@
+partdown 3
+part "Screw M2.5 x 6" {
+  material "304 stainless"
+  color "#A9ADB2"
+  bought
+  designation "Pan head self-tapping screw M2.5 x 6, stainless"
+  // rough: the thread is left out
+  sketch rod on xy { rod = circle(d: 2.4 mm) }
+  shank = extrude(rod, 6 mm, down: true)
+  sketch cap on xy { cap = circle(d: 5 mm) }
+  head = extrude(cap, 1.9 mm)
+  rim = fillet(edges(head.top, head.sides), 0.8 mm)
+  sketch cross on head.top { cross = rect(2.6 mm, 0.6 mm) + rect(0.6 mm, 2.6 mm) }
+  drive = cut(cross, depth: 1 mm)
+  frame seat = place(origin: [0, 0, 0], z: [0, 0, 1])
+  frame under_head = place(origin: [0, 0, 0], z: [0, 0, -1])
+}

@@ -1,0 +1,11 @@
+partdown 3
+part "Rubber foot" {
+  material "Rubber" (density: 1150 kg/m3)
+  color "#8E9194"
+  bought
+  designation "Self-adhesive rubber foot, 8 mm across, 2.5 mm high"
+  sketch plan on xy { disc = circle(d: 8 mm) }
+  foot = extrude(plan, 2.5 mm)
+  rim = fillet(edges(foot.top, foot.sides), 1 mm)
+  frame glue = place(foot.bottom, at: [0, 0])
+}

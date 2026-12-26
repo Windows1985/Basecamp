@@ -1,0 +1,26 @@
+partdown 3
+part "Plug-in sensor board" {
+  color "#1D2126"
+  mass 2 g
+  bought
+  designation "STEMMA QT sensor board, 25.4 x 17.8 mm"
+
+  param deep = 17.78 mm in 17..23 mm "Board depth"
+  param chip = 3 mm in 2..11 mm "Sensor size"
+  param chip_h = 1.4 mm in 1..7 mm "Sensor height"
+  sketch plan on xy { board = rect(25.4 mm, deep, corner: 2.5 mm) }
+  board = extrude(plan, 1.6 mm)
+  holes = hole(board.top, at: grid(center: [0, 0], count: [2, 2], step: [20.32 mm, deep - 5.08 mm]), d: 2.5 mm)
+  sketch chip_plan on board.top { sensor = rect(chip, chip) }
+  sensor = extrude(chip_plan, chip_h)
+  // Sockets, each with its plug and the start of the cable
+  sketch plug_plan on board.top { plugs = repeat(rect(14 mm, 6.4 mm), at: [[14.7 mm, 0], [-14.7 mm, 0]]) }
+  plugs = extrude(plug_plan, 3 mm)
+  color sensor.top "#C7CBD0"
+  color plugs.top "#F0EEE8"
+  frame foot = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+  frame screw_a = place(origin: [10.16 mm, deep / 2 - 2.54 mm, 1.6 mm], z: [0, 0, 1], x: [1, 0, 0])
+  frame screw_b = place(origin: [10.16 mm, 2.54 mm - deep / 2, 1.6 mm], z: [0, 0, 1], x: [1, 0, 0])
+  frame under_a = place(origin: [10.16 mm, deep / 2 - 2.54 mm, 0], z: [0, 0, -1], x: [1, 0, 0])
+  frame under_b = place(origin: [10.16 mm, 2.54 mm - deep / 2, 0], z: [0, 0, -1], x: [1, 0, 0])
+}

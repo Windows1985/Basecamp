@@ -1,0 +1,17 @@
+partdown 3
+part "Touch screen glass" {
+  mass 15 g
+  color "#101114"
+  bought
+  designation ""
+  sketch plan on xy { outline = rect(50 mm, 69.2 mm) }
+  glass = extrude(plan, 4 mm, down: true)
+  // A sample of what the screen shows at night.
+  sketch clock_plan on glass.start { clock = text("22:41", height: 9.5 mm, font: sans, at: [0, 3 mm], align: center) }
+  clock = extrude(clock_plan, 0.05 mm)
+  sketch label_plan on glass.start { label = text("TAP TO SLEEP", height: 2.4 mm, font: sans, at: [0, -8 mm], align: center) }
+  label = extrude(label_plan, 0.05 mm)
+  color clock "#F0C690"
+  color label "#9C8464"
+  frame glass_front = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

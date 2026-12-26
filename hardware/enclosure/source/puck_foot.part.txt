@@ -1,0 +1,47 @@
+partdown 3
+part "Puck foot" {
+  material "PETG"
+  color "#C9CBCC"
+  made by print(walls: 3, infill: 20)
+  or made by print(process: "SLS"), material "PA12"
+
+  param dia = 52.2 mm in 50..62 mm "Diameter"
+  param thick = 3 mm in 2.6..4 mm "Thickness"
+
+  sketch plan on xy { disc = circle(d: dia) }
+  foot = extrude(plan, thick)
+  foot_edge = chamfer(edges(foot.bottom, foot.sides), 0.4 mm)
+
+  // Seats for the CO2 board (left) and the temperature board (right, at the vents)
+  let seat_h = 1.5 mm
+  let co2_x = -10.2 mm
+  let temp_x = 11.2 mm
+  let co2_screw = [co2_x + 8.89 mm, 10.16 mm]
+  let co2_pin = [co2_x - 8.89 mm, -10.16 mm]
+  let temp_screw = [temp_x - 6.35 mm, 10.16 mm]
+  let temp_pin = [temp_x + 6.35 mm, -10.16 mm]
+  let seats = [co2_screw, co2_pin, [co2_x - 8.89 mm, 10.16 mm], [co2_x + 8.89 mm, -10.16 mm], temp_screw, temp_pin, [temp_x + 6.35 mm, 10.16 mm], [temp_x - 6.35 mm, -10.16 mm]]
+  sketch seat_plan on xy(thick - 0.5 mm) { posts = repeat(circle(d: 5.2 mm), at: seats) }
+  posts = extrude(seat_plan, seat_h + 0.5 mm)
+  sketch pin_plan on xy(thick) { pins = repeat(circle(d: 2.1 mm), at: [co2_pin, temp_pin]) }
+  pins = extrude(pin_plan, seat_h + 1.4 mm)
+  sketch screw_plan on xy(thick + seat_h) { holes = repeat(circle(d: 2.1 mm), at: [co2_screw, temp_screw]) }
+  board_screws = cut(screw_plan)
+
+  // Two screws from below hold the shell
+  foot_screws = hole(foot.bottom, at: [[0, 22.2 mm], [4.8 mm, -21.7 mm]], d: 2.9 mm, counterbore_d: 5.2 mm, counterbore_depth: 2.1 mm)
+
+  // A small cable tie goes through here, so that a tug never reaches the plug
+  sketch tie_plan on foot.top { ties = repeat(rect(1.6 mm, 3.4 mm), at: [[-5.4 mm, 18 mm], [0.2 mm, 18 mm]]) }
+  tie_slots = cut(tie_plan)
+
+  // Air also enters from below the boards
+  let slit = formula(cx, is: repeat(slot(from: [cx - 5 mm, 0], to: [cx + 5 mm, 0], width: 1.8 mm), at: [[0, -6 mm], [0, -2 mm], [0, 2 mm], [0, 6 mm]]))
+  sketch air_plan on foot.top { slits = slit(co2_x) + slit(temp_x) }
+  air_slits = cut(air_plan)
+
+  frame o = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+  frame co2_seat = place(origin: [co2_x, 0, thick + seat_h], z: [0, 0, 1], x: [0, 1, 0])
+  frame temp_seat = place(origin: [temp_x, 0, thick + seat_h], z: [0, 0, 1], x: [0, 1, 0])
+  frame print_bed = place(foot.bottom, at: [0, 0])
+}

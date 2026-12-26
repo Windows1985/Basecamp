@@ -1,0 +1,46 @@
+partdown 3
+part "Raspberry Pi 4" {
+  mass 46 g
+  color "#2F6B45"
+  bought
+  designation "Raspberry Pi 4 Model B, 2 GB"
+  // X runs from the SD card's end, Y from the edge with the power socket.
+  sketch plan on xy { outline = rect(85 mm, 56 mm, center: [42.5 mm, 28 mm], corner: 3 mm) - repeat(circle(d: 2.7 mm), at: [[3.5 mm, 3.5 mm], [61.5 mm, 3.5 mm], [3.5 mm, 52.5 mm], [61.5 mm, 52.5 mm]]) }
+  board = extrude(plan, 1.4 mm)
+  sketch chip_plan on board.top { chips = rect(15 mm, 12 mm, center: [45.5 mm, 34 mm]) + rect(8 mm, 8 mm, center: [58 mm, 30 mm]) + rect(12 mm, 10 mm, center: [10 mm, 40 mm]) }
+  chips = extrude(chip_plan, 1.2 mm)
+  color chips.end "#1B1D20"
+  color chips.sides "#1B1D20"
+  sketch sink_plan on board.top { sink = rect(15 mm, 15 mm, center: [29.5 mm, 32.5 mm]) }
+  sink = extrude(sink_plan, 3 mm)
+  sketch fin_plan on sink.end { fins = repeat(rect(1.2 mm, 15 mm, center: [22.6 mm, 32.5 mm]), at: row(from: [0, 0], to: [13.8 mm, 0], count: 6)) }
+  fins = extrude(fin_plan, 7 mm)
+  color sink "#B9BDC2"
+  color fins "#B9BDC2"
+  // The sockets.
+  sketch usb_plan on xy(1.4 mm) { usb = rect(21.5 mm, 15 mm, center: [77.25 mm, 9 mm]) + rect(21.5 mm, 15 mm, center: [77.25 mm, 27 mm]) }
+  usb = extrude(usb_plan, 16 mm)
+  sketch net_plan on xy(1.4 mm) { net = rect(22 mm, 16 mm, center: [77 mm, 45.75 mm]) }
+  net = extrude(net_plan, 13.6 mm)
+  sketch low_plan on xy(1.4 mm) { low = rect(9 mm, 7.5 mm, center: [11.2 mm, 2.45 mm]) + rect(7 mm, 7.8 mm, center: [26 mm, 2.6 mm]) + rect(7 mm, 7.8 mm, center: [39.5 mm, 2.6 mm]) }
+  low = extrude(low_plan, 3.2 mm)
+  sketch jack_plan on xy(1.4 mm) { jack = rect(7 mm, 14.6 mm, center: [54 mm, 4.7 mm]) }
+  jack = extrude(jack_plan, 6 mm)
+  // The microSD card below the board.
+  sketch card_plan on xy(-1.9 mm) { card = rect(14.6 mm, 12 mm, center: [4.7 mm, 28 mm]) }
+  card = extrude(card_plan, 1.9 mm)
+  // The mouths of the sockets.
+  sketch usb_mouth_plan on usb.right { mouths = repeat(rect(13 mm, 5.6 mm), at: [[9 mm, 5.6 mm], [9 mm, 13.2 mm], [27 mm, 5.6 mm], [27 mm, 13.2 mm]]) }
+  usb_mouths = cut(usb_mouth_plan, depth: 8 mm)
+  sketch net_mouth_plan on net.right { mouth = rect(12 mm, 8 mm, center: [45.75 mm, 7.5 mm]) }
+  net_mouth = cut(net_mouth_plan, depth: 9 mm)
+  color usb "#B4B8BD"
+  color net "#B4B8BD"
+  color low "#B4B8BD"
+  color jack "#B4B8BD"
+  color card "#B4B8BD"
+  color usb_mouths "#2B4C8C"
+  color net_mouth "#26282B"
+  frame corner = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+  frame holes = place(board.top, at: [0, 0])
+}

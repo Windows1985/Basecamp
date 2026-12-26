@@ -1,0 +1,21 @@
+partdown 3
+part "ESP32-S3-DevKitC-1" {
+  color "#22262B"
+  mass 9 g
+  bought
+  designation "ESP32-S3-DevKitC-1 board"
+  // Stands upright: antenna up, USB sockets down, parts toward -Y
+  param long = 63 mm in 60..69 mm "Length with the antenna"
+  param wide = 25.4 mm in 25..28 mm "Width"
+  sketch plan on xz { board = rect(wide, long - 6 mm, center: [0, (long - 6 mm) / 2]) }
+  board = extrude(plan, 1.6 mm)
+  sketch module_plan on xz(1.6 mm) { module = rect(18 mm, 25.5 mm, center: [0, long - 12.75 mm]) }
+  module = extrude(module_plan, 3.2 mm)
+  sketch usb_plan on xz(1.6 mm) { usb = repeat(rect(9 mm, 7.7 mm, center: [0, 2.65 mm]), at: [[-6.5 mm, 0], [6.5 mm, 0]]) }
+  usb = extrude(usb_plan, 3.2 mm)
+  sketch pin_plan on xz(0.1 mm) { rows = repeat(rect(2.5 mm, long - 9 mm, center: [0, (long - 7 mm) / 2]), at: [[wide / 2 - 1.27 mm, 0], [1.27 mm - wide / 2, 0]]) }
+  pins = extrude(pin_plan, 8.7 mm, down: true)
+  color module.front "#C7CBD0"
+  color usb.front "#C7CBD0"
+  frame foot = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+}

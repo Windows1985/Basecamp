@@ -1,0 +1,15 @@
+partdown 3
+part "Microphone" {
+  mass 2 g
+  color "#20242B"
+  bought
+  designation "I2S microphone board ICS-43434 (Adafruit 6049)"
+  // Upright, with its sound port toward -Y and the pins at the bottom.
+  sketch plan on xz { outline = rect(16.51 mm, 12.7 mm, center: [0, 6.35 mm], corner: 1 mm) - repeat(circle(d: 2.5 mm), at: [[-5.715 mm, 10.16 mm], [5.715 mm, 10.16 mm]]) - circle(d: 0.8 mm, center: [0, 7.1 mm]) }
+  board = extrude(plan, 1.6 mm, down: true)
+  sketch pin_plan on board.back { pins = rect(15.2 mm, 2.54 mm, center: [0, 2.54 mm]) }
+  pins = extrude(pin_plan, 16.5 mm)
+  sketch tail_plan on board.front { tails = rect(13.4 mm, 0.7 mm, center: [0, 2.54 mm]) }
+  tails = extrude(tail_plan, 1.6 mm)
+  frame foot = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

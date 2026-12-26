@@ -24,7 +24,7 @@ The main components are listed below. See `hardware/bom.md` for the full list wi
 | 2.8 inch IPS SPI touchscreen | 1 | MSP2807 with ILI9341 driver, 240x320 pixels |
 | DS3231 RTC module | 1 | Battery-backed real-time clock; maintains timestamps during offline power cycles |
 
-The enclosure is 3D printed in matte black PLA at 96 x 136 x 49mm assembled (pod peak 74mm). The v4 magnetic-lid design lifts off tool-free for daily access; two M3x45 travel screws thread through the rear posts for transport only. Both ESP32 nodes power directly from the Pi's rear USB-A ports (no hub required). Networking uses a hotspot-first architecture: wlan0 runs as an isolated AP for the ESP32 nodes (the WiFi link exists solely because CSI is a property of a WiFi association), and eth0 provides internet and dashboard access. See `hardware/wiring.md` for GPIO assignments, `hardware/bom.md` for the complete component list, and `docs/networking.md` for the wlan0/eth0 architecture.
+Three small printed cases hold it: a bedside unit of 67 x 103 mm with the Pi, screen, radar and microphone, a round sensor puck of 60 mm for the air and light sensors, and a slim case for each ESP32 node. They print without supports and close with one size of screw; see `hardware/enclosure/README.md`. The Pi's WiFi is an isolated hotspot for the ESP32 nodes (the WiFi link exists solely because CSI is a property of a WiFi association), and Ethernet provides internet and dashboard access. See `hardware/assembly.md` for the build, `hardware/wiring.md` for the pins, `hardware/bom.md` for the parts and `docs/networking.md` for the network.
 
 ## Architecture
 

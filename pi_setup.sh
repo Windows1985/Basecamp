@@ -139,6 +139,12 @@ interfaces() {
     # Presents the INMP441 on the I2S bus as a sound card
     append_if_missing "dtoverlay=googlevoicehat-soundcard" "${BOOT_CONFIG}"
     append_if_missing "dtoverlay=i2c-rtc,ds3231" "${BOOT_CONFIG}"
+    # The Pi's own lights off: it stands beside a bed, in a white case
+    local light
+    for light in pwr_led_trigger=default-on pwr_led_activelow=off act_led_trigger=none \
+                 act_led_activelow=off eth_led0=4 eth_led1=4; do
+        append_if_missing "dtparam=${light}" "${BOOT_CONFIG}"
+    done
 
     raspi-config nonint do_i2c 0
     raspi-config nonint do_spi 0

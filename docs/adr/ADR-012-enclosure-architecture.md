@@ -1,7 +1,7 @@
 # ADR-011: Enclosure Architecture
 
 **Date:** 2026-06-11
-**Status:** Accepted
+**Status:** Superseded by ADR-016 (enclosure v6)
 
 ---
 

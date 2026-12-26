@@ -1,0 +1,12 @@
+partdown 3
+assembly "Node" {
+  param board_long = 63 mm in 60..70 mm "Length of your ESP32 board"
+  use carrier = part("node_carrier.part", board_long: board_long)
+  use sleeve = part("node_sleeve.part", board_long: board_long)
+  use board = part("esp32_board.part", long: board_long)
+  use screw = part("screw.part")
+  joint cover = fixed(carrier.o, sleeve.o, same_way: true)
+  joint seat = fixed(carrier.board_seat, board.foot, same_way: true)
+  joint fasten = fixed(carrier.screw_seat, screw.seat, same_way: true)
+  fit thread = threaded(screw, sleeve)
+}

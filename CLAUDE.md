@@ -145,4 +145,5 @@ python morning/app.py                # http://localhost:5000/dashboard/
 
 - Design decisions are recorded in `docs/adr/`; ADR-013 (data integrity) and ADR-014 (analysis rules) cover the software. Update them when a decision changes.
 - Tests live next to the code (`server/test_*.py`, `pipeline/test_*.py`); tests that span modules are in `tests/`. Fixtures are in `conftest.py`.
+- The enclosure (ADR-016) is drawn in 3D Builds. `hardware/enclosure/source/` is a copy of its text files, `print/` and `step/` are exports: change the model first, then export again.
 - `data/` holds personal biometric data. Never commit anything from it.

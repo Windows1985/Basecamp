@@ -1,0 +1,17 @@
+partdown 3
+part "Radar" {
+  mass 2 g
+  color "#2E5F8F"
+  bought
+  designation "HLK-LD2410C 24 GHz presence radar"
+  // Upright, with the antennas toward -Y and the pins at the top.
+  sketch plan on xz { outline = rect(16 mm, 22 mm, center: [0, 11 mm]) }
+  board = extrude(plan, 1.6 mm, down: true)
+  sketch chip_plan on board.back { chip = rect(11 mm, 14 mm, center: [0, 11 mm]) }
+  chip = extrude(chip_plan, 2 mm)
+  sketch pin_plan on board.back.near([0, 1.6 mm, 21 mm]) { pins = rect(13 mm, 2.6 mm, center: [0, 20.7 mm]) }
+  pins = extrude(pin_plan, 16.5 mm)
+  color pins "#2A2C2F"
+  color chip "#1B1D20"
+  frame foot = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

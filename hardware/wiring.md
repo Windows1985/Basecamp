@@ -45,7 +45,7 @@ the outer one.
 **Leave pins 36 and 40 empty** (GPIO 16 and 21): the microphone driver uses them.
 
 Three screen pins share a Pi pin with a touch pin. Bridge each pair **at the screen** with a short
-wire on the back of its pin header, or use Y jumper wires. The Pi then needs nine wires for the screen.
+wire on the back of its pin header, or use Y jumper wires. The Pi then needs eleven wires for the screen.
 
 Check every wire against the table before the first power-on. The mistakes that destroy something are
 5 V on a 3.3 V part and a swapped VCC and GND; everything else only fails to work.
@@ -121,6 +121,14 @@ enable_uart=1
 dtoverlay=disable-bt
 dtoverlay=googlevoicehat-soundcard
 dtoverlay=i2c-rtc,ds3231
+dtparam=pwr_led_trigger=default-on
+dtparam=pwr_led_activelow=off
+dtparam=act_led_trigger=none
+dtparam=act_led_activelow=off
+dtparam=eth_led0=4
+dtparam=eth_led1=4
 ```
+
+The last six switch off the Pi's own lights, which would glow through the white case at night.
 
 The script also turns off the serial console. Reboot before testing any sensors.
