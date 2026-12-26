@@ -19,5 +19,7 @@ CSI frames are parsed using CSIKit where available, with a CSV fallback for fram
 
 In synthetic testing against known ground-truth breathing signals, the frequency extraction achieves approximately plus or minus 0.06 BPM accuracy. This figure has not yet been validated on real overnight data.
 
+**Open question:** The rest of this project expects firmware that sends CSI over UDP and reads its settings from NVS. That is not confirmed for the upstream ESP32-CSI-Tool; `firmware/ESP32_SETUP.md` lists exactly what the Pi expects.
+
 ## Consequences
 The firmware flashing procedure uses ESP32-CSI-Tool scripts in the firmware/ directory. The custom processing layer adds development time compared to using RuView out of the box, but every processing decision is visible and adjustable. Filter parameters were chosen based on published literature and will likely require tuning once real subcarrier data from the specific room geometry is available. CSIKit is listed in requirements as an optional dependency; the CSV fallback ensures the pipeline runs without it.

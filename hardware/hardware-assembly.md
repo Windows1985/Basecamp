@@ -1,4 +1,9 @@
-# Enclosure Assembly Guide
+# Enclosure Assembly Guide (v3)
+
+> **Outdated.** This guide describes the v3 enclosure with four corner screws and a powered USB
+> hub. The current v4 enclosure has a magnetic lid and no hub; follow `hardware/assembly.md` and
+> ADR-012. The cable routing and inspection advice here still helps. The software commands do not
+> apply any more.
 
 Step-by-step guide for assembling all hardware into the Basecamp enclosure.
 Follow after `hardware/assembly.md` (Pi OS setup and daemon verification) is complete.

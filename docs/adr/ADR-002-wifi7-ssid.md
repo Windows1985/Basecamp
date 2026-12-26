@@ -1,5 +1,7 @@
 # ADR-002: Dedicated 2.4GHz SSID for WiFi 7 router
 
+**Status:** Superseded by ADR-012 (enclosure v4), which uses the Pi's own hotspot.
+
 ## Context
 The home router is an ASUS RT-BE series (WiFi 7 / 802.11be). The ESP32-S3 firmware stack expects standard 802.11n behaviour on 2.4GHz. WiFi 7 introduces BSS colouring, MU-MIMO enhancements, and channel management features that interfere with CSI capture.
 

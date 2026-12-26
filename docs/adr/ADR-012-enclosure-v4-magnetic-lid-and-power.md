@@ -64,12 +64,12 @@ Chosen. wlan0 runs as an isolated access point for the ESP32 nodes only (fixed c
 
 This architecture produces an identical RF environment at every location: same Pi radio, same SSID, same channel, same two node MAC addresses. CSI baselines transfer between locations without retraining. It also eliminates the ASUS router configuration burden entirely.
 
-**One-radio constraint:** The Pi 4 has a single combo radio chip (wlan0). It can operate as an AP or a station, not simultaneously both. Internet access requires eth0. The hotspot setup documented in pi_setup.sh configures NAT from wlan0 to eth0 to give the nodes internet access if needed (not required for CSI operation).
+**One-radio constraint:** The Pi 4 has a single combo radio chip (wlan0). It can operate as an AP or a station, not simultaneously both. Internet access requires eth0. The hotspot set up by pi_setup.sh is isolated: no NAT, gateway or DNS, because the nodes do not need the internet.
 
 **NTP and timekeeping:** An offline Pi (no eth0) loses time on power cycles because the Pi 4 has no battery-backed real-time clock. Corrupted timestamps break session attribution and the morning pipeline. The DS3231 RTC module (I2C address 0x68, ~Y10) is added to the BOM and enabled via `dtoverlay=i2c-rtc,ds3231` in config.txt. fake-hwclock must be disabled; the DS3231 provides hardware-backed time that survives offline power cycles. This is a hard dependency of the hotspot-everywhere architecture.
 
 **Consequences of Option B:**
-- pi_setup.sh becomes the canonical setup script (merges former pi_setup_hotspot.sh). Router-mode instructions retained in a deprecated appendix.
+- pi_setup.sh becomes the canonical setup script (merges former pi_setup_hotspot.sh). Router mode is no longer set up; ADR-002 keeps its settings.
 - DS3231 RTC added to BOM and I2C bus (address 0x68; add to expected i2cdetect list).
 - timedatectl check added to bring-up procedure to confirm the RTC is providing time offline.
 
@@ -97,4 +97,4 @@ Optional future experiment: `rfkill block bluetooth` during measurement windows 
 - Magnet polarity must be checked before gluing; reversal is non-recoverable without drilling.
 - Travel screws (2x M3x45) required before any relocation; keep them in the enclosure bag.
 - DS3231 RTC required for correct offline operation; fake-hwclock must be disabled.
-- Phone internet access requires eth0 or joining the Pi hotspot (no transparent bridging to the wider LAN via wlan0).
+- A phone on the Pi hotspot reaches the dashboard but not the internet.

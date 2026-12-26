@@ -4,7 +4,7 @@ Basecamp is a single-person research project and the primary audience for this g
 
 ## Hardware requirements
 
-The overnight daemons require a Raspberry Pi 4, two ESP32-S3 nodes, a 24GHz mmWave radar module, an I2S microphone, and four I2C sensors. None of this hardware is needed to develop, test, or extend the pipeline code. The `MOCK_HARDWARE = True` flag in `server/config.py` causes all three daemons and the pipeline to generate realistic synthetic data instead of reading from physical sensors.
+The overnight daemons require a Raspberry Pi 4, two ESP32-S3 nodes, a 24GHz mmWave radar module, an I2S microphone, and four I2C sensors. None of this hardware is needed to develop, test, or extend the pipeline code. The `MOCK_HARDWARE = True` flag in `server/config.py` causes all daemons to generate realistic synthetic data instead of reading from physical sensors.
 
 ## Development setup
 
@@ -20,23 +20,20 @@ python3 -m venv venv
 source venv/bin/activate        # Linux / macOS
 # venv\Scripts\activate         # Windows
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (requirements-dev.txt adds pytest, ruff and the notebook libraries)
+pip install -r requirements-dev.txt
 
-# Initialise the database
-python -c "from server.db import init_db; from server.config import DB_PATH; init_db(DB_PATH)"
+# Generate synthetic nights, creating the database if needed
+python pipeline/simulate.py --nights 30
 
-# Generate synthetic sensor data for one overnight session
-python pipeline/simulate.py
+# Run the morning pipeline against all of them
+python pipeline/batch.py --all --no-notify
 
-# Run the full morning pipeline against that session
-python pipeline/batch.py
-
-# Start the Flask API (port 5000)
+# Start the web app (port 5000)
 python morning/app.py
 
-# Start the React dashboard development server (port 5173)
-cd dashboard && npm install && npm run dev
+# Start the React dashboard development server (port 5173, uses the web app's API)
+cd dashboard && npm ci && npm run dev
 ```
 
 Verify the setup is working by checking that `python pipeline/batch.py` completes without errors and prints a recovery score between 0 and 100.
@@ -44,27 +41,24 @@ Verify the setup is working by checking that `python pipeline/batch.py` complete
 ## Running the tests
 
 ```bash
-# Pipeline unit tests (17 assertions covering features, scoring, staging, attribution)
-python -m pytest pipeline/test_pipeline.py -v
+# All Python tests (about half a minute), no hardware needed
+python -m pytest
 
-# Daemon integration test (mock mode, 5-second run, no hardware needed)
-python server/test_daemons.py
+# One file
+python -m pytest pipeline/test_staging.py -v
 
-# Sleep stage classifier tests
-python pipeline/test_staging.py
+# Lint
+ruff check .
 
-# Touchscreen controller tests (pygame mock mode)
-python server/test_screen.py
-
-# Sleep mode state machine tests
-python server/test_sleepmode.py
+# Dashboard
+cd dashboard && npm run lint && npm test && npm run build
 ```
 
-All tests should pass on a clean checkout with `MOCK_HARDWARE = True`.
+The same checks run on GitHub for every pull request and every push to `main` (`.github/workflows/ci.yml`). Tests use temporary databases and never touch `data/`.
 
 ## Architecture overview
 
-Three overnight daemons write to SQLite while the subject sleeps. At bed exit, `server/presence.py` spawns `pipeline/batch.py` as a subprocess. The batch pipeline runs seven steps in sequence and continues on per-step failure so a single broken step does not suppress the morning report. The Flask app at `morning/app.py` serves the dashboard and accepts subjective morning ratings.
+The overnight daemons write to SQLite while the subject sleeps. When the night ends, `server/sleepmode.py` runs `pipeline/batch.py` as a subprocess. The batch pipeline runs its steps in sequence and continues on per-step failure so a single broken step does not suppress the morning report. The Flask app at `morning/app.py` serves the dashboard and accepts subjective morning ratings.
 
 See `docs/adr/` for the reasoning behind every significant design choice. Reading the ADRs before making a structural change is strongly recommended.
 
@@ -76,11 +70,15 @@ Significant design decisions are documented as ADRs in `docs/adr/`. Each ADR cov
 
 - Python files follow PEP 8 with a 100-character line limit.
 - All pipeline step functions take `(session_id: int, db_path: str)` and return a result dict.
-- Database connections are always obtained via `server/db.py::get_connection(db_path)`, which sets `row_factory = sqlite3.Row`. Do not create connections directly with `sqlite3.connect`.
+- Database connections are always obtained via `server/db.py`: `with connect(db_path) as conn:` commits and closes, `get_connection(db_path)` returns a plain connection for long-lived use. Both set `row_factory = sqlite3.Row`. Do not create connections directly with `sqlite3.connect`.
 - Hardware-specific imports (`smbus2`, `pyserial`, `sounddevice`, `RPi.GPIO`) are wrapped in `try/except ImportError` so files import cleanly on non-Pi machines.
+- Timestamps in the database are UTC (`server/timeutil.py`); convert to local time only for display.
+- A value that was not measured is `None`. Never substitute a typical one.
 - `server/config.py` is the single source of truth for thresholds, I2C addresses, pin numbers, and other constants. Do not hardcode sensor addresses or GPIO numbers in module code.
 
 ## Data privacy
+
+`basecamp.env` holds the notification topic and hotspot password and is git-ignored too.
 
 The database at `data/basecamp.db` contains personal biometric data. It is excluded from version control via `.gitignore`. Do not commit any file from `data/` unless it is a schema file or a synthetic test fixture.
 

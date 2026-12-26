@@ -95,7 +95,9 @@ cd /home/pi/basecamp
 sudo bash pi_setup.sh
 ```
 
-The script configures wlan0 as an isolated AP for the ESP32 nodes, sets eth0 as a DHCP client for internet and NTP, enables the DS3231 RTC overlay, installs all Python dependencies, configures UART for the radar, enables I2C/SPI, and installs systemd services.
+Be connected by ethernet: the script turns the Pi's WiFi into the hotspot, which ends an SSH session over WiFi.
+
+The script configures wlan0 as an isolated AP for the ESP32 nodes, sets eth0 as a DHCP client for internet and NTP, enables the DS3231 RTC overlay, installs the Python dependencies into `venv/`, builds the dashboard, configures UART for the radar, enables I2C/SPI, and installs and enables the systemd services. It generates a notification topic and a hotspot password, stores them in `basecamp.env`, and prints both. Running it again is safe.
 
 Pi power enters through the left wall slot via the right-angle USB-C adapter -- no internal routing needed.
 
@@ -112,14 +114,13 @@ sudo reboot
 The morning report and crash notifications are sent via ntfy. Set up before the first overnight run.
 
 1. Install the [ntfy app](https://ntfy.sh) on your phone
-2. Subscribe to a topic name of your choice (e.g., `basecamp-ethan-2024`) -- keep it unguessable
-3. Edit the config on the Pi:
+2. Show the topic that the setup script generated, and subscribe to it in the app:
 
 ```bash
-nano /home/pi/basecamp/server/config.py
+grep NTFY_TOPIC /home/pi/basecamp/basecamp.env
 ```
 
-Set `NTFY_TOPIC` to your chosen topic name. Save and close.
+Anyone who knows the topic name can read the reports, so keep it unguessable. To use another one, edit that line and restart the services.
 
 Test the notification:
 
@@ -165,7 +166,7 @@ Wire all I2C devices to the Pi before this step. All share GPIO 2 (SDA) and GPIO
 sudo i2cdetect -y 1
 ```
 
-Expected output shows all five addresses populated. Example:
+Expected output shows all five addresses populated. The RTC shows as `UU` instead of `68` once its driver is loaded. Example:
 
 ```
      0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
@@ -175,7 +176,7 @@ Expected output shows all five addresses populated. Example:
 30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 40: -- -- -- -- 44 -- -- -- -- -- -- -- -- -- -- --
 50: -- -- -- -- -- -- -- -- -- 59 -- -- -- -- -- --
-60: -- -- 62 -- -- -- -- -- 68 -- -- -- -- -- -- --
+60: -- -- 62 -- -- -- -- -- UU -- -- -- -- -- -- --
 ```
 
 If an address is missing, check the wiring for that device. SDA/SCL reversed and insufficient 3.3V power are the most common causes.
@@ -223,7 +224,9 @@ Take the Pi outdoors (or near an open window) for this step. Outdoor CO2 is appr
 
 ```bash
 cd /home/pi/basecamp
-python3 server/calibrate_scd40.py
+sudo systemctl stop basecamp-logger        # it reads the same sensor
+venv/bin/python3 server/calibrate_scd40.py
+sudo systemctl start basecamp-logger
 ```
 
 The script runs for approximately 3 minutes and prints readings. Expected output: 400-450ppm.
@@ -234,12 +237,14 @@ If readings are consistently outside 380-480ppm, the chip is likely a clone. Rep
 
 ## 8. Verify the Radar
 
-The HLK-LD2410C requires **5V power** (not 3.3V) and the Pi's hardware UART. Verify `dtoverlay=disable-bt` is present in `/boot/config.txt` (pi_setup.sh adds this automatically).
+The HLK-LD2410C requires **5V power** (not 3.3V) and the Pi's hardware UART. Verify `dtoverlay=disable-bt` is present in `/boot/firmware/config.txt` (pi_setup.sh adds this automatically).
 
 Wire the radar TX->GPIO 15 (Pi RXD), RX->GPIO 14 (Pi TXD), VCC->5V pin, GND->GND.
 
 ```bash
-python3 -c "
+cd /home/pi/basecamp
+sudo systemctl stop basecamp-presence      # it holds the serial port
+venv/bin/python3 -c "
 import serial, time
 s = serial.Serial('/dev/ttyAMA0', 256000, timeout=2)
 time.sleep(0.5)
@@ -247,9 +252,10 @@ data = s.read(100)
 print(f'Read {len(data)} bytes: {data.hex()}')
 s.close()
 "
+sudo systemctl start basecamp-presence
 ```
 
-Expected: reads 100 bytes of radar output. If `len(data)` is 0, check TX/RX are not swapped.
+Expected: reads 100 bytes of radar output, containing `f4f3f2f1` (the start of a frame). If `len(data)` is 0, check TX/RX are not swapped.
 
 ---
 
@@ -258,10 +264,17 @@ Expected: reads 100 bytes of radar output. If `len(data)` is 0, check TX/RX are 
 Wire INMP441 to GPIO 18 (BCK), 19 (LRCK), 20 (DIN). See `hardware/wiring.md` for full pinout including L/R select.
 
 ```bash
-# Record 3 seconds of audio
-arecord -D plughw:1 -c1 -r 16000 -f S32_LE -d 3 /tmp/test.wav
-# Play it back
-aplay /tmp/test.wav
+sudo systemctl stop basecamp-audio         # it holds the microphone
+arecord -l                                 # find the googlevoicehat card number
+# Record 3 seconds of audio; replace 0 with that number
+arecord -D plughw:0 -c1 -r 16000 -f S32_LE -d 3 /tmp/test.wav
+sudo systemctl start basecamp-audio
+```
+
+The Pi has no speaker, so copy the file to your computer and listen there:
+
+```bash
+scp pi@basecamp.local:/tmp/test.wav .
 ```
 
 ---
@@ -272,7 +285,9 @@ Wire the ILI9341 touchscreen to the SPI pins. See `hardware/wiring.md` for full 
 
 ```bash
 cd /home/pi/basecamp
-python3 server/screen.py --test
+sudo systemctl stop basecamp-sleepmode     # it draws on the screen
+venv/bin/python3 server/screen.py --test
+sudo systemctl start basecamp-sleepmode
 ```
 
 Expected: the screen displays the IDLE layout (time, no score).
@@ -281,17 +296,17 @@ Expected: the screen displays the IDLE layout (time, no score).
 
 ## 11. Flash and Verify ESP32 Node 1
 
-Follow the instructions in `firmware/README.md` to flash the ESP32-CSI-Tool firmware.
+Follow the instructions in `firmware/ESP32_SETUP.md`. Read its first section before building: the firmware has to send CSI over UDP, which is not confirmed for the upstream ESP32-CSI-Tool.
 
 Key configuration before flashing:
-- Target SSID: `Basecamp-Node` (the Pi's own hotspot)
+- Target SSID: `Basecamp-Node` (the Pi's own hotspot), password `BASECAMP_AP_PASSWORD` in `basecamp.env`
 - UDP target IP: `192.168.4.1` (the Pi's AP address)
 - UDP target port: `5500` (default in `server/config.py`)
 
 On the Pi, verify the CSI stream is arriving:
 
 ```bash
-cd /home/pi/basecamp
+sudo systemctl stop basecamp-csi           # it holds the port
 timeout 10 python3 -c "
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -311,22 +326,17 @@ while True:
 "
 ```
 
-Expected: 5 packets received within 10 seconds. If no packets arrive, verify the ESP32 is connected to `Basecamp-Node` (check `hostapd` logs for association events).
+Expected: 5 packets received within 10 seconds. If no packets arrive, verify the ESP32 is connected to `Basecamp-Node` (check `hostapd` logs for association events). Then run `sudo systemctl start basecamp-csi`.
 
 ---
 
 ## 12. First Overnight Run (Single Node)
 
-Start all services:
+The services start at boot. Verify that all six are running and reporting:
 
 ```bash
-sudo systemctl start basecamp-logger basecamp-presence basecamp-audio basecamp-csi basecamp-screen
-```
-
-Verify all are running:
-
-```bash
-sudo systemctl status basecamp-*
+systemctl status 'basecamp-*'
+curl http://localhost:5000/health
 ```
 
 **Final assembly (if enclosure has arrived):**
@@ -346,7 +356,7 @@ Place Node 2 on the right ledge, antenna end facing the bed, at mattress height.
 Verify both nodes are streaming simultaneously:
 
 ```bash
-cd /home/pi/basecamp
+sudo systemctl stop basecamp-csi
 timeout 15 python3 -c "
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -366,7 +376,7 @@ for ip, count in sources.items():
 "
 ```
 
-Expected: two source IPs, each with a similar packet count.
+Expected: two source IPs, each with a similar packet count. Then run `sudo systemctl start basecamp-csi`.
 
 ---
 
@@ -378,7 +388,7 @@ After the second overnight run completes, open the morning log via the touchscre
 http://basecamp.local:5000
 ```
 
-Submit Recovery, Energy, Clarity, and Mood scores (1-10 each).
+Submit Recovery, Energy, Clarity, and Mood scores (1-10 each). The evening form (caffeine, exercise, stress, screens) is on the same page. The dashboard is at `http://basecamp.local:5000/dashboard/`.
 
 ---
 
@@ -386,14 +396,15 @@ Submit Recovery, Energy, Clarity, and Mood scores (1-10 each).
 
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
-| `i2cdetect` shows no addresses | I2C not enabled | Verify `dtparam=i2c_arm=on` in `/boot/config.txt`; reboot |
-| DS3231 (0x68) not detected | RTC not wired or overlay missing | Add `dtoverlay=i2c-rtc,ds3231` to `/boot/config.txt`; reboot |
-| Radar reads 0 bytes | Bluetooth not disabled, wrong UART | Verify `dtoverlay=disable-bt` in `/boot/config.txt`; check TX/RX not swapped |
+| `i2cdetect` shows no addresses | I2C not enabled | Verify `dtparam=i2c_arm=on` in `/boot/firmware/config.txt`; reboot |
+| DS3231 (0x68) not detected | RTC not wired or overlay missing | Add `dtoverlay=i2c-rtc,ds3231` to `/boot/firmware/config.txt`; reboot |
+| Radar reads 0 bytes | Bluetooth not disabled, wrong UART | Verify `dtoverlay=disable-bt` in `/boot/firmware/config.txt`; check TX/RX not swapped |
 | SCD40 reads outside 380-480ppm outdoors | Clone chip | Replace sensor |
+| Any service keeps restarting | See its log | `journalctl -u basecamp-NAME -n 50` |
 | CSI no packets | ESP32 not on Basecamp-Node, wrong UDP IP | Check `hostapd` association log; verify UDP target is 192.168.4.1 |
 | Screen stays blank | SPI not enabled, DC/RESET swapped | `ls /dev/spidev*`; check GPIO 24/25 wiring |
 | SGP40 VOC reads erratic | Normal for first 24 hours | Wait for burn-in to complete |
-| ntfy notification not received | Topic name mismatch | Verify `NTFY_TOPIC` in `server/config.py` matches phone subscription |
+| ntfy notification not received | Topic name mismatch | Verify `BASECAMP_NTFY_TOPIC` in `basecamp.env` matches phone subscription |
 | Node 2 brownout resets during WiFi TX | 5m cable is too thin | Replace with 20AWG cable; verify listing states wire gauge |
 | Lid doesn't seat flush | Magnet glued proud on body side | Press body-side magnet deeper into pocket with a flat tool; re-glue if loose |
 | Time wrong after offline power cycle | RTC battery flat or fake-hwclock still active | Replace CR2032; disable fake-hwclock via systemctl |

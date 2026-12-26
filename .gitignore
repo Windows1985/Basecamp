@@ -8,6 +8,8 @@ venv/
 # Generated data
 data/*.db
 data/*.pkl
+data/mesa/
+data/*.png
 data/audio/*.opus
 data/audio/*.npz
 data/audio/*.npy

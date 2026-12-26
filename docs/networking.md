@@ -6,7 +6,7 @@ Basecamp uses a split-radio architecture: wlan0 is an isolated AP for the ESP32 
 
 ## Why the WiFi network exists at all
 
-CSI (channel state information) is a property of a WiFi link. There is no way to collect CSI without a working 802.11 association between the ESP32 nodes and an access point. The Pi's wlan0 AP is that access point. The network carries no general traffic -- only the UDP CSI stream from each ESP32 node to the Pi, and DHCP/DNS for the nodes themselves.
+CSI (channel state information) is a property of a WiFi link. There is no way to collect CSI without a working 802.11 association between the ESP32 nodes and an access point. The Pi's wlan0 AP is that access point. The network carries no general traffic -- only the UDP CSI stream from each ESP32 node to the Pi, and DHCP for the nodes themselves. The Pi does not route or translate anything from this network, so the nodes cannot reach the internet, and it hands out no gateway or DNS server.
 
 The AP runs on a fixed channel (channel 6, 20MHz bandwidth, N-only) so the RF environment is identical at every deployment location. This is what makes CSI baselines portable between HK, Shenzhen, and Cate without retraining.
 
@@ -16,10 +16,10 @@ The AP runs on a fixed channel (channel 6, 20MHz bandwidth, N-only) so the RF en
 
 | Interface | Role |
 |-----------|------|
-| wlan0 | AP for ESP32 nodes only. SSID: Basecamp-Node. Fixed IP 192.168.4.1. No internet routing from this interface to the wider LAN. |
+| wlan0 | AP for ESP32 nodes only. SSID: Basecamp-Node (WPA2; pi_setup.sh generates the password and stores it as `BASECAMP_AP_PASSWORD` in `basecamp.env`). Fixed IP 192.168.4.1. No internet routing from this interface to the wider LAN. |
 | eth0 | DHCP client. Internet, NTP, and dashboard access. Phone and laptop reach the dashboard here. |
 
-The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 and a station client on a router's SSID. All internet access requires eth0.
+The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 and a station client on a router's SSID. All internet access requires eth0. This also means that running pi_setup.sh ends any WiFi connection the Pi had: be on ethernet, or use `sudo bash pi_setup.sh --no-hotspot` to leave WiFi alone.
 
 ---
 
@@ -27,10 +27,11 @@ The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 an
 
 **Home (ethernet connected):**
 - Pi's eth0 gets a LAN IP from the home router.
-- Phone on the same LAN opens `http://basecamp.local:5000` or the Pi's LAN IP.
+- Phone on the same LAN opens `http://basecamp.local:5000` (log form) or `http://basecamp.local:5000/dashboard/`, or the same with the Pi's LAN IP.
+- The web app has no login: anyone on that LAN can read it. Do not forward the port.
 
 **Cate School (dorm room, ethernet connected):**
-- Same as home: eth0 on the school LAN, dashboard accessible from any device on the same LAN segment.
+- Same as home: eth0 on the school LAN, dashboard accessible from any device on the same LAN segment. That includes other people's devices, and there is no login. On a shared network, set `BASECAMP_APP_HOST=192.168.4.1` in `basecamp.env` so that only the Pi's own hotspot can open it.
 - ESP32 nodes connect to Basecamp-Node (wlan0); they do not need internet access.
 
 **No ethernet available:**
@@ -56,8 +57,6 @@ Bluetooth is disabled (`dtoverlay=disable-bt` in config.txt). The Pi's BT radio 
 
 ---
 
-## Deprecated: router-dependent setup
+## Superseded: router-dependent setup
 
-The original v1/v2/v3 setup used a dedicated 2.4GHz legacy SSID on an ASUS WiFi 7 router (SSID: RuView-24, N-only, 20MHz, MU-MIMO off). This required manual router configuration at every location, produced different RF environments at each site, and was incompatible with school network infrastructure.
-
-The router-mode configuration is retained in the pi_setup.sh deprecated appendix in case a router is available and preferred. The hotspot setup in pi_setup.sh is the canonical path.
+The v1 to v3 setup used a dedicated 2.4GHz SSID (RuView-24) on an ASUS WiFi 7 router. It needed manual router configuration at every location and gave a different RF environment at each one. See ADR-002 for the settings and ADR-012 for why it was replaced. The hotspot is the only setup `pi_setup.sh` configures.
