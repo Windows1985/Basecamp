@@ -1,0 +1,14 @@
+# Hardware libraries for the Raspberry Pi, on top of requirements.txt.
+# pi_setup.sh installs both. spidev, sdnotify and the gas index algorithm have no
+# prebuilt arm64 package, so python3-dev and a compiler are needed.
+-r requirements.txt
+
+rpi-lgpio                          # drop-in RPi.GPIO that works on Bookworm kernels
+spidev
+smbus2
+pyserial
+sounddevice
+pygame
+luma.lcd
+sdnotify                           # systemd readiness and watchdog
+sensirion-gas-index-algorithm      # SGP40 raw signal -> VOC index

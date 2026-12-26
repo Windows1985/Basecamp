@@ -9,32 +9,26 @@ score (0-100):
     amber  >= GLOW_AMBER_THRESHOLD (default 40)
     red    <  GLOW_AMBER_THRESHOLD
 
-LED turns on at bed exit alongside the screen backlight, and off when the
-sleep session starts. GPIO pins are defined in server/config.py.
+The LED lights up when the morning score is ready and goes off with the screen or
+when a sleep session starts. It stays dark until there is a score: showing green
+for a night nobody has looked at yet would be a guess.
+GPIO pins are defined in server/config.py.
 """
+import logging
 import os
 import sys
-import logging
-import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from server.config import (
+    GLOW_AMBER_THRESHOLD,
+    GLOW_B_PIN,
+    GLOW_G_PIN,
+    GLOW_GREEN_THRESHOLD,
+    GLOW_R_PIN,
+    MOCK_HARDWARE,
+)
 
 log = logging.getLogger("glow")
-
-try:
-    from server.config import (
-        GLOW_R_PIN, GLOW_G_PIN, GLOW_B_PIN,
-        GLOW_GREEN_THRESHOLD, GLOW_AMBER_THRESHOLD,
-        MOCK_HARDWARE,
-    )
-except (ImportError, AttributeError):
-    GLOW_R_PIN = 16
-    GLOW_G_PIN = 20
-    GLOW_B_PIN = 21
-    GLOW_GREEN_THRESHOLD = 70
-    GLOW_AMBER_THRESHOLD = 40
-    MOCK_HARDWARE = True
-
 
 # RGB tuples for each state (PWM not used; pins are simple on/off)
 _COLOR_GREEN = (False, True,  False)
@@ -105,17 +99,16 @@ class GlowLED:
         except Exception as e:
             log.debug("Glow LED output error: %s", e)
 
-    def set_score(self, score: float):
-        """Cache the recovery score so the correct colour shows on next wake."""
+    def set_score(self, score):
+        """Remember the recovery score (None = unknown); updates a lit LED at once."""
         self._score = score
+        if self._on:
+            self.wake()
 
     def wake(self):
-        """Turn on at bed exit with the colour for the current score."""
+        """Light up in the colour of the current score, if there is one."""
         self._on = True
-        if self._score is None:
-            self._set_color(_COLOR_GREEN)
-        else:
-            self._set_color(score_to_color(self._score))
+        self._set_color(_COLOR_OFF if self._score is None else score_to_color(self._score))
 
     def sleep(self):
         """Turn off when sleep session starts."""
@@ -131,6 +124,7 @@ class GlowLED:
         self.off()
         if self._gpio_ready:
             try:
-                self._gpio.cleanup()
+                # Only our pins: a bare cleanup() would also reset the screen's
+                self._gpio.cleanup((GLOW_R_PIN, GLOW_G_PIN, GLOW_B_PIN))
             except Exception:
                 pass

@@ -1,25 +1,25 @@
 """
 server/crash_notify.py
 
-Stdlib-only crash notification module for Basecamp daemons.
-Sends ntfy push notifications when a daemon fails; tracks failure counts
-in SQLite so repeated failures within the same night escalate to high priority.
+Crash notifications for the Basecamp daemons, standard library only so it still
+works when the virtualenv is broken. Failure counts are kept per night in SQLite,
+so a daemon stuck in a crash loop does not ring the phone every ten seconds.
+
+systemd runs it from ExecStopPost in every daemon unit:
+
+    python server/crash_notify.py basecamp-logger.service
 """
-import json
 import os
 import sqlite3
 import sys
-import urllib.request
-import urllib.error
-from datetime import date, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-try:
-    from server.config import DB_PATH, NTFY_SERVER, NTFY_TOPIC
-except ImportError:
-    DB_PATH = "data/basecamp.db"
-    NTFY_SERVER = "https://ntfy.sh"
-    NTFY_TOPIC = "basecamp-recovery"
+from server import notify
+from server.config import DB_PATH
+from server.timeutil import night_date, utc_iso
+
+# Push on these failure counts, then on every 50th
+_NOTIFY_ON = (1, 3, 10)
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS daemon_failures (
@@ -39,125 +39,96 @@ def _ensure_table(conn):
 
 
 def _get_failure_count(daemon_name):
-    """Return today's failure count for daemon_name without modifying it."""
-    today = date.today().isoformat()
+    """Failures of daemon_name tonight. A night runs noon to noon."""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
         try:
             _ensure_table(conn)
             row = conn.execute(
                 "SELECT failure_count FROM daemon_failures WHERE daemon_name=? AND date=?",
-                (daemon_name, today),
+                (daemon_name, night_date()),
             ).fetchone()
             return row[0] if row else 0
         finally:
             conn.close()
-    except Exception:
+    except sqlite3.Error:
         return 0
 
 
-def _send_ntfy(title, body, priority, tags):
-    """POST a notification to ntfy. Returns True on 2xx, False otherwise. Never raises."""
-    url = f"{NTFY_SERVER}/{NTFY_TOPIC}"
-    payload = json.dumps({
-        "topic": NTFY_TOPIC,
-        "title": title,
-        "message": body,
-        "priority": priority,
-        "tags": tags,
-    }).encode()
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def _record_failure(daemon_name):
+    """Count one more failure tonight. A broken database must not block the message."""
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status < 300
-    except Exception:
-        return False
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            _ensure_table(conn)
+            conn.execute(
+                """INSERT INTO daemon_failures
+                       (daemon_name, date, failure_count, last_notified_at)
+                   VALUES (?, ?, 1, ?)
+                   ON CONFLICT(daemon_name, date) DO UPDATE SET
+                       failure_count = failure_count + 1,
+                       last_notified_at = excluded.last_notified_at""",
+                (daemon_name, night_date(), utc_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def should_push(failure_count):
+    return failure_count in _NOTIFY_ON or failure_count % 50 == 0
 
 
 def notify_crash(daemon_name, failure_count, last_error=None):
     """
-    Send an ntfy push notification for a daemon crash.
+    Record a daemon crash and push a notification for it.
 
-    Increments the failure counter in the database, then sends a push notification.
-    Priority is "high" and tag is "rotating_light" for failure_count >= 3; otherwise
-    priority is "default" and tag is "warning".
-
-    Returns True on success, False on any failure. Never raises.
+    High priority from the third failure of the night on. Returns True if the
+    push went out. Never raises.
     """
-    try:
-        # Record the failure in the database.
-        today = date.today().isoformat()
-        now_str = datetime.utcnow().isoformat()
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            try:
-                _ensure_table(conn)
-                conn.execute(
-                    """INSERT INTO daemon_failures
-                           (daemon_name, date, failure_count, last_notified_at)
-                       VALUES (?, ?, 1, ?)
-                       ON CONFLICT(daemon_name, date) DO UPDATE SET
-                           failure_count = failure_count + 1,
-                           last_notified_at = excluded.last_notified_at""",
-                    (daemon_name, today, now_str),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception:
-            pass  # DB errors must not block the notification
-
-        if failure_count >= 3:
-            priority = "high"
-            tags = ["rotating_light"]
-        else:
-            priority = "default"
-            tags = ["warning"]
-
-        title = f"Basecamp: {daemon_name} crashed"
-        body = f"{daemon_name} has failed {failure_count} time(s) tonight."
-        if last_error:
-            body += f"\n{last_error[:200]}"
-
-        return _send_ntfy(title, body, priority, tags)
-    except Exception:
-        return False
+    _record_failure(daemon_name)
+    repeated = failure_count >= 3
+    body = f"{daemon_name} has failed {failure_count} time(s) tonight."
+    if last_error:
+        body += f"\n{last_error[:200]}"
+    return notify.push(
+        f"Basecamp: {daemon_name} crashed", body,
+        tags=["rotating_light" if repeated else "warning"],
+        priority="high" if repeated else "default",
+    )
 
 
 def notify_recovery(daemon_name):
     """
-    Send a low-priority ntfy notification that daemon_name has recovered.
+    Push a low-priority message that daemon_name is running again.
 
-    Only sends if there were failures recorded for daemon_name today.
-    Returns True on success, False if no failures today or on any error. Never raises.
+    Returns False without sending if it had no failures tonight. Never raises.
     """
-    try:
-        count = _get_failure_count(daemon_name)
-        if count <= 0:
-            return False
-
-        title = f"Basecamp: {daemon_name} recovered"
-        body = f"{daemon_name} is running again after {count} failure(s) tonight."
-        return _send_ntfy(title, body, "low", ["white_check_mark"])
-    except Exception:
+    count = _get_failure_count(daemon_name)
+    if count <= 0:
         return False
+    return notify.push(
+        f"Basecamp: {daemon_name} recovered",
+        f"{daemon_name} is running again after {count} failure(s) tonight.",
+        tags=["white_check_mark"], priority="low",
+    )
+
+
+def main(argv):
+    daemon_name = (argv[1] if len(argv) > 1 else "unknown").replace(".service", "")
+    # systemd sets SERVICE_RESULT for ExecStopPost; a normal stop is not a crash
+    result = os.environ.get("SERVICE_RESULT", "")
+    if result == "success":
+        return 0
+    failure_count = _get_failure_count(daemon_name) + 1
+    if should_push(failure_count):
+        notify_crash(daemon_name, failure_count, f"Reason: {result}" if result else None)
+    else:
+        _record_failure(daemon_name)
+    return 0
 
 
 if __name__ == "__main__":
-    # Called by systemd OnFailure via basecamp-notify@.service.
-    # argv[1] is the failed unit name, e.g. "basecamp-logger.service" (%i specifier).
-    unit_name = sys.argv[1] if len(sys.argv) > 1 else "unknown"
-    daemon_name = unit_name.replace(".service", "")
-
-    # Read the count before incrementing so we can pass count+1 to notify_crash,
-    # which will then perform the actual increment.
-    pre_count = _get_failure_count(daemon_name)
-    failure_count = pre_count + 1
-
-    ok = notify_crash(daemon_name, failure_count)
-    sys.exit(0 if ok else 1)
+    sys.exit(main(sys.argv))

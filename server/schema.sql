@@ -111,8 +111,9 @@ CREATE TABLE IF NOT EXISTS shap_values (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER REFERENCES sleep_sessions(id),
     timestamp TEXT NOT NULL,
-    feature_name TEXT,
-    shap_value REAL
+    feature_name TEXT,   -- the sentence shown to the user
+    shap_value REAL,     -- points gained (+) or lost (-) against a good night
+    feature_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS csi_variance (
@@ -158,3 +159,30 @@ CREATE TABLE IF NOT EXISTS daemon_failures (
     last_notified_at TEXT,
     UNIQUE(daemon_name, date)
 );
+
+CREATE TABLE IF NOT EXISTS night_features (
+    session_id    INTEGER PRIMARY KEY REFERENCES sleep_sessions(id),
+    computed_at   TEXT NOT NULL,
+    features_json TEXT NOT NULL
+);
+
+-- Every nightly query filters on a time range, and the raw tables grow by
+-- hundreds of thousands of rows a night.
+CREATE INDEX IF NOT EXISTS idx_sensor_readings_ts ON sensor_readings(timestamp);
+CREATE INDEX IF NOT EXISTS idx_csi_readings_ts    ON csi_readings(timestamp);
+CREATE INDEX IF NOT EXISTS idx_csi_variance_ts    ON csi_variance(timestamp);
+CREATE INDEX IF NOT EXISTS idx_radar_events_ts    ON radar_events(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audio_chunks_ts    ON audio_chunks(timestamp);
+CREATE INDEX IF NOT EXISTS idx_sleep_sessions_ts  ON sleep_sessions(bed_entry);
+CREATE INDEX IF NOT EXISTS idx_sleep_stages_sess  ON sleep_stages(session_id);
+CREATE INDEX IF NOT EXISTS idx_scores_sess        ON recovery_scores(session_id);
+CREATE INDEX IF NOT EXISTS idx_shap_sess          ON shap_values(session_id);
+CREATE INDEX IF NOT EXISTS idx_trends_sess        ON feature_trends(session_id);
+CREATE INDEX IF NOT EXISTS idx_morning_log_sess   ON morning_log(session_id);
+CREATE INDEX IF NOT EXISTS idx_evening_log_date   ON evening_log(date);
+
+-- Re-running the pipeline used to append a second score for the same night.
+-- Readers go through this view so old duplicates never surface.
+CREATE VIEW IF NOT EXISTS latest_scores AS
+    SELECT * FROM recovery_scores
+    WHERE id IN (SELECT MAX(id) FROM recovery_scores GROUP BY session_id);
