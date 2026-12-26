@@ -116,13 +116,15 @@ CREATE TABLE IF NOT EXISTS shap_values (
     feature_key TEXT
 );
 
-CREATE TABLE IF NOT EXISTS csi_variance (
+-- 20 Hz per node; what the columns mean is in pipeline/csi_signal.py
+CREATE TABLE IF NOT EXISTS csi_signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,
     node_id TEXT NOT NULL,
-    variance_value REAL NOT NULL,
-    pi_timestamp REAL,
-    signal_quality REAL
+    level REAL NOT NULL,
+    shape1 REAL NOT NULL,
+    shape2 REAL NOT NULL,
+    shape3 REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS service_heartbeats (
@@ -170,7 +172,7 @@ CREATE TABLE IF NOT EXISTS night_features (
 -- hundreds of thousands of rows a night.
 CREATE INDEX IF NOT EXISTS idx_sensor_readings_ts ON sensor_readings(timestamp);
 CREATE INDEX IF NOT EXISTS idx_csi_readings_ts    ON csi_readings(timestamp);
-CREATE INDEX IF NOT EXISTS idx_csi_variance_ts    ON csi_variance(timestamp);
+CREATE INDEX IF NOT EXISTS idx_csi_signals_ts     ON csi_signals(timestamp);
 CREATE INDEX IF NOT EXISTS idx_radar_events_ts    ON radar_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_audio_chunks_ts    ON audio_chunks(timestamp);
 CREATE INDEX IF NOT EXISTS idx_sleep_sessions_ts  ON sleep_sessions(bed_entry);

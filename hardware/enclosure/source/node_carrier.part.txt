@@ -1,0 +1,41 @@
+partdown 3
+part "Node carrier" {
+  material "PETG"
+  color "#C9CBCC"
+  made by print(walls: 3, infill: 25)
+  or made by print(process: "SLS"), material "PA12"
+
+  param board_long = 63 mm in 60..70 mm "Length of your ESP32 board"
+  use sleeve = part("node_sleeve.part", board_long: board_long)
+  param play = 0.25 mm in 0.15..0.4 mm "Gap to the sleeve, each side"
+  let in_x = sleeve.wide - 2 * sleeve.wall
+  let in_y = sleeve.thick - 2 * sleeve.wall
+  let front_in = -in_y / 2
+  let board_front = front_in + 3.5 mm
+  let board_back = board_front + 1.6 mm
+
+  sketch plan on xy { outline = rect(in_x - 2 * play, in_y - 2 * play, corner: 3.75 mm) }
+  plate = extrude(plan, 3 mm)
+
+  // A channel between the two rows of pins holds the board to the front and runs on the sleeve's rail
+  sketch spine_plan on xy(2.5 mm) {
+    outline = rect(14 mm, 9 mm, center: [0, board_back + 4.5 mm]) - rect(7.8 mm, 9 mm, center: [0, board_back + 6.3 mm])
+  }
+  spine = extrude(spine_plan, board_long - 9 mm)
+
+  // The board's edge stands in this groove; its two USB sockets reach through to the outside
+  sketch groove_plan on xy(6 mm) { groove = rect(40 mm, 2 mm, center: [0, board_front + 0.8 mm]) }
+  groove = cut(groove_plan, depth: 4.5 mm)
+  sketch pin_plan on xy(6 mm) { rows = repeat(rect(6 mm, 14 mm, center: [0, board_back + 6.8 mm]), at: [[12.4 mm, 0], [-12.4 mm, 0]]) }
+  pin_room = cut(pin_plan, depth: 4.5 mm)
+  sketch usb_plan on plate.bottom { usb = repeat(rect(9.8 mm, 5 mm, corner: 1 mm), at: [[-6.5 mm, -board_front + 1.7 mm], [6.5 mm, -board_front + 1.7 mm]]) }
+  usb = cut(usb_plan, depth: 3 mm)
+
+  let screw_y = in_y / 2 - 3.9 mm
+  screw = hole(plate.bottom, at: [0, -screw_y], d: 2.9 mm, counterbore_d: 5.2 mm, counterbore_depth: 2.1 mm)
+
+  frame o = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+  frame board_seat = place(origin: [0, board_back, 1.5 mm], z: [0, 0, 1], x: [1, 0, 0])
+  frame screw_seat = place(origin: [0, screw_y, 2.1 mm], z: [0, 0, -1], x: [1, 0, 0])
+  frame print_bed = place(plate.bottom, at: [0, 0])
+}

@@ -1,0 +1,13 @@
+partdown 3
+part "Glow light" {
+  mass 0.4 g
+  color "#E9E4D6"
+  bought
+  designation "5 mm RGB LED, common cathode, diffused, with three 330 ohm resistors"
+  // The tip is at the origin and looks toward -Y.
+  sketch half on yz { half = path([0, 0], arc([2.5 mm, 2.5 mm], center: [2.5 mm, 0], way: cw), line([5.5 mm, 2.5 mm]), line([5.5 mm, 2.95 mm]), line([6.7 mm, 2.95 mm]), line([6.7 mm, 0])) }
+  body = revolve(half, axis: x)
+  sketch leg_plan on body.back { legs = repeat(rect(0.5 mm, 0.5 mm), at: row(from: [-1.9 mm, 0], to: [1.9 mm, 0], count: 4)) }
+  legs = extrude(leg_plan, 3 mm)
+  frame tip = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

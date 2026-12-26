@@ -1,12 +1,12 @@
 """
 CSI feature extraction — morning batch path.
 
-Reads the 20 Hz cross-subcarrier variance signal written by server/csi_ingest.py
-from the csi_variance table, then for every 30-second window extracts:
-  - breathing_rate  (BPM) via bandpass FFT
+Reads the 20 Hz signals written by server/csi_ingest.py from the csi_signals table (what they
+mean: pipeline/csi_signal.py), then for every 30-second window extracts:
+  - breathing_rate  (BPM) via bandpass FFT, from whichever signal shows breathing best
   - breathing_regularity (0-1, peak / total band power)
-  - movement_power  (RMS of high-passed variance signal, relative to the node's
-    own baseline -- see _relative_movement)
+  - movement_power  (how much the channel changes faster than breathing, above the
+    night's quiet level -- see _movement)
 
 Results are written to csi_readings (one row per window, node_id "node_X" for
 individual nodes and "fused" for the quality-weighted multi-node result).
@@ -22,6 +22,7 @@ from collections import defaultdict
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from pipeline.csi_signal import SIGNAL_NAMES
 from server.db import connect
 from server.timeutil import from_unix, parse_ts, to_unix
 
@@ -32,7 +33,7 @@ BREATH_LOW_HZ = 0.10   # 6 BPM lower bound
 BREATH_HIGH_HZ = 0.50  # 30 BPM upper bound
 MOVE_HIGH_HZ = 0.50    # high-pass cutoff for movement
 FILTER_ORDER = 4
-FS = 20.0              # variance signal sample rate (Hz)
+FS = 20.0              # signal sample rate (Hz)
 WINDOW_SECONDS = 30
 WINDOW_SAMPLES = int(WINDOW_SECONDS * FS)  # 600
 NFFT = 8192            # zero-padded FFT length — gives 0.0024 Hz resolution
@@ -44,14 +45,19 @@ MAX_GAP_SECONDS = 3.0
 # Nodes this far from the best node's breathing rate locked onto something else
 FUSION_AGREEMENT_BPM = 2.0
 
+# Puts movement on the scale of MOVEMENT_THRESHOLD_LOW/HIGH in server/config.py. In 27 public
+# ESP32-S3 recordings (three boards) _movement was 0.02-0.12 with nobody or a still person in
+# the room and 0.22-0.66 with somebody moving. Calibration replaces the thresholds after 7 nights.
+MOVEMENT_SCALE = 2.5
+
 LOW_CONFIDENCE_THRESHOLD = 0.5   # quality < this → low confidence
 
 
 # ── Signal quality ─────────────────────────────────────────────────────────────
 
-def compute_signal_quality(variance_window, fs=FS):
+def compute_signal_quality(signal_window, fs=FS):
     """
-    Compute a 0.0–1.0 signal quality score for a 30-second variance window.
+    Compute a 0.0–1.0 signal quality score for a 30-second window.
 
     Uses FFT-based peak-to-noise ratio in the breathing band (0.1–0.5 Hz):
       - peak power / mean noise power of remaining band bins
@@ -60,11 +66,11 @@ def compute_signal_quality(variance_window, fs=FS):
 
     Returns 0.0 for zero/empty inputs without raising.
     """
-    n = len(variance_window)
+    n = len(signal_window)
     if n < 2:
         return 0.0
 
-    arr = np.asarray(variance_window, dtype=float)
+    arr = np.asarray(signal_window, dtype=float)
     if not np.any(arr):
         return 0.0
 
@@ -122,26 +128,25 @@ def _highpass_sos(cutoff=MOVE_HIGH_HZ, fs=FS, order=FILTER_ORDER):
     return butter(order, cutoff / nyq, btype="highpass", output="sos")
 
 
-def extract_window_features(variance_window, fs=FS):
+def extract_breathing(signal_window, fs=FS):
     """
-    Extract breathing rate, regularity, and movement power from one window.
+    Extract breathing rate and regularity from one window.
 
     Args:
-        variance_window: 1-D float array (ideally WINDOW_SAMPLES long).
+        signal_window: 1-D float array (ideally WINDOW_SAMPLES long).
         fs: sample rate in Hz.
 
     Returns:
-        dict with keys: breathing_rate_bpm, breathing_regularity,
-                        movement_power, peak_freq_hz.
+        dict with keys: breathing_rate_bpm, breathing_regularity, peak_freq_hz.
         Returns None if the window is too short to filter.
     """
     from scipy.signal import sosfiltfilt
 
-    n = len(variance_window)
+    n = len(signal_window)
     if n < max(12, 3 * FILTER_ORDER * 2):
         return None
 
-    signal = variance_window - float(np.mean(variance_window))
+    signal = signal_window - float(np.mean(signal_window))
 
     # ── Breathing extraction ──────────────────────────────────────────────────
     bp_sos = _bandpass_sos(fs=fs)
@@ -169,15 +174,9 @@ def extract_window_features(variance_window, fs=FS):
     peak_power = float(band_mag[peak_idx] ** 2)
     regularity = peak_power / band_power if band_power > 0 else 0.0
 
-    # ── Movement extraction ───────────────────────────────────────────────────
-    hp_sos = _highpass_sos(fs=fs)
-    hp_filtered = sosfiltfilt(hp_sos, signal)
-    movement_power = float(np.sqrt(np.mean(hp_filtered ** 2)))
-
     return {
         "breathing_rate_bpm": breathing_rate_bpm,
         "breathing_regularity": regularity,
-        "movement_power": movement_power,
         "peak_freq_hz": peak_freq,
     }
 
@@ -195,26 +194,39 @@ def _resample_window(t, v, start, window_sec=WINDOW_SECONDS, fs=FS):
     edges = np.concatenate(([start], t, [start + window_sec]))
     if np.max(np.diff(edges)) > MAX_GAP_SECONDS:
         return None
-    return np.interp(start + np.arange(n) / fs, t, v)
+    grid = start + np.arange(n) / fs
+    return np.column_stack([np.interp(grid, t, column) for column in v.T])
 
 
-def _relative_movement(powers, baseline):
+def _movement(window):
+    """RMS of everything faster than breathing in the three shape signals together."""
+    from scipy.signal import sosfiltfilt
+
+    shape = window[:, 1:] - window[:, 1:].mean(axis=0)
+    fast = sosfiltfilt(_highpass_sos(), shape, axis=0)
+    return float(np.sqrt(np.sum(np.mean(fast ** 2, axis=0))))
+
+
+def _breathing_signals(window):
     """
-    Turn raw high-pass power into a unitless movement score.
+    Candidate breathing signals from one window of [samples, signals].
 
-    Raw power grows with the square of the received amplitude, so its scale depends
-    on the board, the distance and the gain. On real ESP32 amplitudes a motionless
-    room reads about 5, far above the 0.30 "awake" threshold. Dividing by the node's
-    median variance removes the scale; subtracting the night's quiet level removes
-    the noise floor. Still sleep then sits near 0 on any hardware.
+    The three shape components see the same breath with different strength and sign. Their
+    first principal component within the breathing band is the mix that sees it best.
     """
-    relative = np.asarray(powers, dtype=float) / max(baseline, 1e-12)
-    return np.maximum(0.0, relative - np.percentile(relative, 10))
+    from scipy.signal import sosfiltfilt
+
+    shape = window[:, 1:] - window[:, 1:].mean(axis=0)
+    in_band = sosfiltfilt(_bandpass_sos(), shape, axis=0)
+    mix = np.linalg.svd(in_band, full_matrices=False)[2][0]
+    return [window[:, 0], shape @ mix]
 
 
 def _process_node(t, v, t0):
     """
     Features for one node, keyed by window index since t0 (Unix seconds).
+
+    t: sample times; v: [samples, signals] in the order of csi_signal.SIGNAL_NAMES.
 
     Windows are anchored to bed entry for every node, so index i means the same
     30 seconds everywhere.
@@ -224,15 +236,18 @@ def _process_node(t, v, t0):
     for w in np.unique(index):
         inside = index == w
         chunk = _resample_window(t[inside], v[inside], t0 + w * WINDOW_SECONDS)
-        features = extract_window_features(chunk) if chunk is not None else None
-        if features:
-            features["signal_quality"] = compute_signal_quality(chunk)
-            windows[int(w)] = features
-    if windows:
-        movement = _relative_movement(
-            [f["movement_power"] for f in windows.values()], float(np.median(v)))
-        for features, value in zip(windows.values(), movement):
-            features["movement_power"] = float(value)
+        if chunk is None:
+            continue
+        best = max(_breathing_signals(chunk), key=compute_signal_quality)
+        windows[int(w)] = {
+            **extract_breathing(best),
+            "movement_power": _movement(chunk),
+            "signal_quality": compute_signal_quality(best),
+        }
+    # What is left in the quietest windows is receiver noise
+    quiet = np.percentile([f["movement_power"] for f in windows.values()], 10) if windows else 0
+    for features in windows.values():
+        features["movement_power"] = MOVEMENT_SCALE * max(0.0, features["movement_power"] - quiet)
     return windows
 
 
@@ -294,14 +309,14 @@ def load_csi_windows(conn, bed_entry, bed_exit):
 
 def extract_csi_features(session_id, db_path):
     """
-    Read the stored 20 Hz variance signal for a session, extract per-window
+    Read the stored 20 Hz signals of a session, extract per-window
     breathing and movement features, and write them to csi_readings.
 
-    If csi_variance holds nothing for the session (simulated nights, or raw data
+    If csi_signals holds nothing for the session (simulated nights, or raw data
     already pruned) csi_readings is left as it is.
 
     Returns:
-        list of fused window dicts (empty if no variance data).
+        list of fused window dicts (empty if no raw data).
     """
     with connect(db_path) as conn:
         session = conn.execute(
@@ -314,19 +329,19 @@ def extract_csi_features(session_id, db_path):
             raise ValueError(f"Session {session_id} is still being recorded")
         bounds = (entry.isoformat(), exit_.isoformat())
         rows = conn.execute(
-            "SELECT timestamp, node_id, variance_value FROM csi_variance "
+            f"SELECT timestamp, node_id, {', '.join(SIGNAL_NAMES)} FROM csi_signals "
             "WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp", bounds,
         ).fetchall()
 
     if not rows:
-        logger.debug("No csi_variance data for session %s", session_id)
+        logger.debug("No csi_signals data for session %s", session_id)
         return []
 
     samples = defaultdict(lambda: ([], []))
     for row in rows:
         t, v = samples[str(row["node_id"])]
         t.append(to_unix(row["timestamp"]))
-        v.append(row["variance_value"])
+        v.append([row[name] for name in SIGNAL_NAMES])
 
     t0 = to_unix(entry)
     node_windows = {

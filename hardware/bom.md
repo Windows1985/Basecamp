@@ -1,51 +1,83 @@
-# Bill of materials
+# Parts list
 
-All components purchased from Taobao. Prices are approximate and may vary by seller.
+Everything for one system. The **Buy** column is what I would order today; **Also works** is what
+fits the same software, so parts you already have are not wasted. ADR-017 has the reasons.
 
-| Component | Spec | Qty | Cost (RMB) |
-|-----------|------|-----|------------|
-| ESP32-S3-DevKitC-1 | N16R8 -- 16MB flash, 8MB PSRAM | 2 | ~50 |
-| Raspberry Pi 4 Model B | 4GB RAM | 1 | ~1000 |
-| SanDisk MicroSD | 32GB Class 10 | 1 | ~25 |
-| Pi power supply | Official 5V/3A USB-C | 1 | ~30 |
-| INMP441 | I2S digital microphone | 1 | ~10 |
-| HLK-LD2410C | 24GHz mmWave radar | 1 | ~25 |
-| SHT40 | Temperature and humidity, I2C | 1 | ~15 |
-| BH1750 | Light sensor, I2C, countersink mount | 1 | ~8 |
-| SCD40 | CO2 sensor -- verify genuineness before use (see notes) | 1 | ~30 |
-| SGP40 | VOC sensor, I2C | 1 | ~25 |
-| 2.8 inch IPS SPI touchscreen | ILI9341 or ST7789 driver | 1 | ~30 |
-| DS3231 RTC module | I2C real-time clock with CR2032 battery | 1 | ~10 |
-| RGB LED + resistors | Recovery glow indicator (O3 lid hole) | 1 | ~2 |
-| Ethernet cable 5m | Pi to router / switch | 1 | ~10 |
-| 830-point breadboard | For prototype assembly | 1 | ~8 |
-| Jumper wires | M-F, F-F, M-M sets | 1 set | ~10 |
-| USB-A-to-C cable 25cm | Node 1 internal (Pi USB-A to Node 1) | 1 | ~5 |
-| USB-A-to-C cable 5m 20AWG | Node 2 long run -- 20AWG wire gauge is a hard requirement; verify the listing specifies wire gauge, not just length | 1 | ~20 |
-| Right-angle USB-C adapter | Pi power, exits through left wall slot | 1 | ~8 |
-| M3 x 45mm pan-head black | Travel screws through rear posts -- install only before transport | 2 | ~5 |
-| O6 x 3mm N35 disc magnets | Lid magnets -- buy 20-pack for spares; 12 used (6 pairs) | 20 | ~8 |
-| O12mm adhesive rubber feet | Placed at four corners inboard | 4 | ~3 |
-| VHB tape or foam tape | Screen module anti-rattle and sensor mounting | 1 sheet | ~5 |
-| O8mm cable grommet | Pre-installed in chimney right wall | 1 | ~3 |
-| M2.5 standoffs and screws | Pi mounting inside enclosure | 1 set | ~8 |
-| Pi 4 heatsink | Compute zone ventilates through rear IO opening | 1 | ~8 |
-| 3D printed enclosure v4 | Matte black PLA, 96 x 136 x 49mm assembled | 1 | ~40 |
+## Electronics
 
-## Total
+| Part | Buy | Also works | Qty |
+|---|---|---|---|
+| Computer | Raspberry Pi 4 Model B, 2 GB | 4 or 8 GB | 1 |
+| Power | Official Raspberry Pi 5.1 V / 3 A USB-C supply | – | 1 |
+| Card | 64 GB high-endurance microSD | Any 32 GB class 10 card, but plan to replace it | 1 |
+| CO₂ | SCD-41 on a STEMMA QT board (Adafruit 5190) | SCD40 boards with a real Sensirion chip | 1 |
+| Temperature, humidity | SHT45 STEMMA QT (Adafruit 5665) | SHT40, SHT41 | 1 |
+| Air quality | SGP40 STEMMA QT (Adafruit 4829) | Any SGP40 board. **Not** SGP41: other commands | 1 |
+| Light | BH1750 STEMMA QT (Adafruit 4681) | Any BH1750 (GY-302), see below | 1 |
+| Clock | DS3231 STEMMA QT (Adafruit 5188) | Any DS3231 with a CR2032 or CR1220 holder | 1 |
+| Clock battery | CR1220 for the board above | What the board takes | 1 |
+| Microphone | ICS-43434 I2S (Adafruit 6049) | INMP441 | 1 |
+| Radar | HLK-LD2410C with its pin header | – | 1 |
+| Screen | 2.8" 240 × 320 SPI touch, **MSP2807** (ILI9341 + XPT2046) | Other ILI9341 boards of 50 × 86 mm | 1 |
+| Glow light | 5 mm RGB LED, common cathode, diffused, + 3 resistors 330 Ω | – | 1 |
+| Nodes | ESP32-S3-DevKitC-1 (N8R8 or N16R8) | Any ESP32-S3 board; the case fits the DevKitC-1 | 2 |
 
-Approximately 1410 RMB depending on sellers and shipping.
+## Cables
 
-## Notes
+| Part | For | Qty |
+|---|---|---|
+| STEMMA QT to 4 female sockets, 150 mm (Adafruit 4397) | Pi header → clock board | 1 |
+| STEMMA QT cable, 50 mm | Between the boards inside the puck | 3 |
+| STEMMA QT cable, 400 mm (or longest up to 500 mm) | Clock board → sensor puck | 1 |
+| Female–female jumper wires, thin, 10–15 cm | Radar, microphone, screen, LED | 25 |
+| USB-A to USB-C cable, 2–3 m | Node power | 2 |
+| USB charger, 5 V, 1 A or more per socket | Both nodes, on their side of the bed | 1 |
+| Ethernet cable | Pi → router. The Pi's WiFi is busy with the nodes | 1 |
 
-The SCD40 is the only component where clones are a significant problem. Fake chips produce plausible-looking but inaccurate CO2 readings, which would corrupt the environmental layer of the recovery score. To verify genuineness, check the following before use.
+**Generic sensor boards** have pin headers instead of STEMMA QT sockets. They work, but need four
+wires each to the same four Pi pins (a small I2C splitter board helps), and they do not fit the puck's
+seats, which are made for the STEMMA QT boards.
 
-The genuine Sensirion SCD40 has the Sensirion logo and the text SCD40 printed clearly on the chip itself. The chip is a small square package soldered onto the breakout board. If the chip markings are absent, smudged, or show a different manufacturer name, it is likely a clone. A second verification method is to run the sensor outdoors for twenty minutes and check whether the reading converges on approximately 400 to 420 ppm, which is the current atmospheric CO2 concentration. A genuine sensor will stabilise in this range. A clone will typically read too high, too low, or fail to stabilise at all.
+**Powering a node from the Pi** also works, through a USB-A to USB-C cable of up to 5 m with 20 AWG
+power wires. Thinner ones drop too much voltage when the node transmits and it restarts. A charger
+beside the nodes avoids the question and a cable across the room.
 
-If the sensor turns out to be a clone, a genuine replacement costs approximately 75 to 80 RMB from a reputable seller and is worth the price given how central the CO2 data is to the environmental scoring layer.
+## Cases
 
-All four environmental sensors (SHT40, BH1750, SCD40, SGP40) and the DS3231 RTC share a single I2C bus, which simplifies wiring considerably. Buy all sensors as breakout boards with pre-soldered headers to avoid soldering during the prototype phase.
+| Part | For | Qty |
+|---|---|---|
+| Printed parts, PETG, about 125 g | See [`enclosure/README.md`](enclosure/README.md) | 1 set |
+| Self-tapping screws for plastic, M2.5 × 6 mm, pan head | Everything; buy 25 | 18 |
+| Rubber feet, 8 mm, self-adhesive | Under the bedside unit | 4 |
+| Cable tie, 2.5 mm wide | Holds the cable in the puck | 1 |
+| VHB pad or strip, 20 mm wide | Sticks a node to a wall or furniture | 2 |
 
-**Node 2 cable gauge:** The 5m USB-A-to-C cable for Node 2 must be 20AWG wire or thicker. Thin cables (28AWG is common for cheap listings) cause voltage drop during ESP32-S3 WiFi TX bursts, triggering brownout resets. Verify the listing specifies wire gauge, not just cable length.
+## Prices I could check
 
-The 3D printed enclosure can be ordered as a print service on Taobao by uploading the STL files from the hardware/enclosure folder. Request 0.2mm layer height and matte black PLA. v4 is slightly smaller than v3; expect approximately Y40.
+December 2026, without shipping and tax. The rest are common parts for a few dollars each.
+
+| Part | Price | Source |
+|---|---|---|
+| Raspberry Pi 4, 2 GB | $67.50 | [The Register](https://www.theregister.com/personal-tech/2026/10/02/once-a-35-computer-the-2-gb-raspberry-pi-4-now-costs-6750/5300774) |
+| SCD-41 board | $49.95 | [Mouser](https://www.mouser.com/ProductDetail/485-5190) |
+| SHT45 board | $13.50 | [Adafruit](https://www.adafruit.com/categories/1005) |
+| ICS-43434 board | £4.80 | [The Pi Hut](https://thepihut.com/products/adafruit-i2s-mems-microphone-breakout-ics-43434) |
+
+## Where not to save
+
+- **CO₂ sensor.** Cheap boards often carry no real Sensirion chip, or an "eCO₂" sensor that guesses
+  from other gases. It is the largest part of the environment score. Test any board outdoors:
+  `server/calibrate_scd40.py` should read about 425 ppm there and refuses to calibrate a board that is
+  more than 100 ppm off.
+- **Memory card.** The Pi writes to it all night, every night. High-endurance cards are made for that.
+- **Pi supply.** A phone charger sags below 5 V under load; the Pi then slows down or restarts at
+  night. `server/selftest.py power` tells you.
+
+## Worth considering later
+
+- **A 60 GHz radar** (Seeed MR60BHA2) reports breathing and heart rate itself. I left it out: I found
+  no independent test of it on sleeping people, and [users](https://smarthomescene.com/reviews/seeed-studio-60ghz-mmwave-sensors-review/)
+  report values that stay frozen or are wrong during sleep. It would make an interesting second
+  source once there are nights to compare it with.
+- **ESP32 boards with an external antenna**, which Espressif [recommends](https://github.com/espressif/esp-csi)
+  for CSI. Try this if a node's signal stays weaker than -70 dBm where you need it.

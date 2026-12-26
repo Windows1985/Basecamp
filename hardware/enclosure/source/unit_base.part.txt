@@ -1,0 +1,74 @@
+partdown 3
+part "Bedside unit base" {
+  material "PETG"
+  color "#C9CBCC"
+  made by print(walls: 3, infill: 25)
+  or made by print(process: "SLS"), material "PA12"
+  or made by print(process: "MJF"), material "PA12"
+
+  use shell = part("unit_shell.part")
+  param thick = 2.4 mm in 2..3 mm "Floor thickness"
+  param gap = 0.3 mm in 0.2..0.5 mm "Gap to the shell"
+  let low = 2 mm
+  let floor_top = low + thick
+  let wall = shell.wall
+  let middle = shell.back - shell.depth / 2
+
+  // The floor stands 1 below the shell and well inside it, as a shadow gap.
+  // why: the back corners are rounder, so that the shell clears them as it turns down over the hooks
+  let round_front = shell.corner - wall - gap
+  let round_back = round_front + 3.4 mm
+  sketch plan on xy(low) { outline = rect(shell.width - 2 * wall - 2 * gap, shell.depth - 2 * wall - 2 * gap, center: [0, middle], corner: [round_front, round_front, round_back, round_back]) }
+  floor = extrude(plan, thick)
+  // The port panel closes the back flush with the shell.
+  sketch panel_foot_plan on xy(low) { foot = rect(57 mm, 8 mm, center: [0, shell.back - 4 mm]) & rect(shell.width, shell.depth, center: [0, middle], corner: shell.corner) }
+  panel_foot = extrude(panel_foot_plan, thick)
+  sketch panel_plan on xy(low) {
+    panel = rect(57 mm, 8 mm, center: [0, shell.back - 4 mm]) & rect(shell.width, shell.depth, center: [0, middle], corner: shell.corner) - rect(shell.width - 2 * wall, shell.depth - 2 * wall, center: [0, middle], corner: shell.corner - wall)
+  }
+  panel = extrude(panel_plan, 28 mm)
+  // Two hooks go into the back of the shell. The shell turns down over them.
+  sketch hook_plan on yz(18.8 mm) {
+    hook = polygon([[50 mm, 25.6 mm], [47.1 mm, 28.5 mm], [47.1 mm, 37.3 mm], [48.5 mm, 37.3 mm], [50.9 mm, 34.9 mm], [50.9 mm, 33.4 mm], [49.2 mm, 33.4 mm], [49.2 mm, 30 mm], [50 mm, 30 mm]])
+  }
+  hook = extrude(hook_plan, 4 mm)
+  other_hook = mirror(hook, across: yz)
+  // Openings for the two USB pairs and the network.
+  sketch port_plan on xz(-40 mm) {
+    usb = rect(15.8 mm, 16.9 mm, center: [18.4 mm, 16.85 mm]) + rect(15.8 mm, 16.9 mm, center: [0.4 mm, 16.85 mm])
+    network = rect(16.8 mm, 14.5 mm, center: [-18.35 mm, 15.65 mm])
+    // The cable to the sensor puck lies in here before the shell goes on.
+    cable = rect(8 mm, 8 mm, center: [0, 30.9 mm], corner: [1 mm, 1 mm, 0, 0])
+  }
+  ports = cut(port_plan, depth: 20 mm)
+
+  // The Raspberry Pi stands on these.
+  sketch standoff_plan on xy(floor_top) { standoffs = repeat(circle(d: 6 mm), at: [[23.9 mm, -33.5 mm], [23.9 mm, 24.5 mm], [-25.1 mm, -33.5 mm], [-25.1 mm, 24.5 mm]]) }
+  standoffs = extrude(standoff_plan, 3 mm)
+  // Sockets under the two posts of the shell.
+  sketch socket_plan on xy(floor_top) { sockets = repeat(circle(d: 7 mm), at: [[-25 mm, -43.2 mm], [25 mm, -43.2 mm]]) }
+  sockets = extrude(socket_plan, 1.9 mm)
+  // Three stops that lock the boards in the rails of the shell once it is closed.
+  sketch stop_plan on xy(floor_top) { mic_stop = rect(5 mm, 1.6 mm, center: [-13 mm, -44.7 mm]) }
+  mic_stop = extrude(stop_plan, 9.4 mm)
+  sketch radar_stop_plan on xy(floor_top) { radar_stop = rect(6 mm, 4 mm, center: [13.4 mm, -41.6 mm]) }
+  radar_stop = extrude(radar_stop_plan, 0.5 mm)
+  // why: it reaches only 1.2 over the edge of the Raspberry Pi, which has to pass it on its way in
+  sketch clock_stop_plan on xz(-6.4 mm) {
+    clock_stop = polygon([[28 mm, 4 mm], [30.6 mm, 4 mm], [30.6 mm, 19.4 mm], [28.4 mm, 19.4 mm], [28 mm, 18.6 mm], [28 mm, 16.7 mm], [26.2 mm, 16.7 mm], [26.2 mm, 15.8 mm], [28 mm, 14 mm]])
+  }
+  clock_stop = extrude(clock_stop_plan, 2.6 mm, down: true)
+
+  pi_holes = hole(standoffs.end, at: [[23.9 mm, -33.5 mm], [23.9 mm, 24.5 mm], [-25.1 mm, -33.5 mm], [-25.1 mm, 24.5 mm]], d: 2.1 mm)
+  shell_holes = hole(floor.bottom, at: [[-25 mm, 43.2 mm], [25 mm, 43.2 mm]], d: 2.8 mm, counterbore_d: 5.3 mm, counterbore_depth: 2.2 mm)
+  feet = hole(floor.bottom, at: [[-15 mm, 42 mm], [15 mm, 42 mm], [-22 mm, -41 mm], [22 mm, -41 mm]], d: 8.6 mm, depth: 0.5 mm)
+  // Cool air comes in below the Raspberry Pi.
+  sketch vent_plan on floor.bottom { vents = repeat(slot(from: [-7.5 mm, 0], to: [7.5 mm, 0], width: 3 mm), at: grid(center: [0, -2 mm], count: [2, 10], step: [21 mm, 6.4 mm])) }
+  vents = cut(vent_plan)
+
+  frame origin = place(origin: [0, 0, 0], z: [0, 0, 1])
+  frame pi_seats = axis(pi_holes, at: standoffs.end)
+  frame foot_seats = axis(feet, at: feet[0].floor)
+  frame screw_seats = axis(shell_holes, at: shell_holes[0].counterbore_floor)
+  frame print_bed = place(floor.bottom, at: [0, 0])
+}

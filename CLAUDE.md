@@ -48,7 +48,7 @@ cd dashboard && npm run lint && npm test && npm run build
 1. `server/logger.py`: every 30 s reads SHT40/BH1750/SCD40/SGP40 (drivers in `server/sensors.py`) into `sensor_readings`
 2. `server/presence.py`: parses LD2410C radar frames into `radar_events`, one row a second. Handles sessions only when sleepmode has no recent heartbeat
 3. `server/audio.py`: records 30 s chunks from the INMP441, classifies them as silence/ambient/snore, saves Opus files, writes `audio_chunks`
-4. `server/csi_ingest.py`: receives CSI over UDP from the two ESP32-S3 nodes and writes 20 Hz `csi_variance`; `pipeline/csi.py` turns that into 30 s `csi_readings` in the morning
+4. `server/csi_ingest.py`: receives CSI over UDP from the two ESP32-S3 nodes and writes 20 Hz `csi_signals` (gain-independent, ADR-015); `pipeline/csi.py` turns that into 30 s `csi_readings` in the morning
 5. `server/sleepmode.py`: state machine that owns `sleep_sessions`, the touchscreen (`server/screen.py`) and the glow LED, and spawns `pipeline/batch.py` when the night ends
 6. `pipeline/batch.py`: morning orchestrator: backup, calibration, CSI and features, staging, score, trends and attribution, anomaly, report, then retraining and pruning
 7. `morning/app.py`: Flask API, log form and built dashboard
@@ -57,7 +57,7 @@ Shared helpers: `server/timeutil.py` (UTC storage, local display, `night_date`),
 
 ### Database
 
-All tables live in `data/basecamp.db` (SQLite). Schema DDL is in `server/schema.sql`. Always connect through `server/db.py`: `with connect(db_path) as conn:` commits and closes, `get_connection(db_path)` is for long-lived connections. Both set `row_factory = sqlite3.Row`. Initialise with `init_db(DB_PATH)`. Tables: `sensor_readings`, `csi_readings`, `radar_events`, `audio_chunks`, `sleep_sessions`, `morning_log`, `evening_log`, `recovery_scores`, `shap_values`, `csi_variance`, `sleep_stages`, `night_features`, `feature_trends`, `personal_thresholds`, `service_heartbeats`, `daemon_state`, `daemon_failures`. Read scores through the view `latest_scores`, because a re-processed night can have several rows.
+All tables live in `data/basecamp.db` (SQLite). Schema DDL is in `server/schema.sql`. Always connect through `server/db.py`: `with connect(db_path) as conn:` commits and closes, `get_connection(db_path)` is for long-lived connections. Both set `row_factory = sqlite3.Row`. Initialise with `init_db(DB_PATH)`. Tables: `sensor_readings`, `csi_readings`, `radar_events`, `audio_chunks`, `sleep_sessions`, `morning_log`, `evening_log`, `recovery_scores`, `shap_values`, `csi_signals`, `sleep_stages`, `night_features`, `feature_trends`, `personal_thresholds`, `service_heartbeats`, `daemon_state`, `daemon_failures`. Read scores through the view `latest_scores`, because a re-processed night can have several rows.
 
 Timestamps are naive UTC ISO strings. A value that was not measured is NULL, never a typical value.
 
@@ -99,7 +99,7 @@ Robust z-scores against earlier nights from 7 nights on, plus a scikit-learn `Is
 `GET /health`: service heartbeats, disk space  
 `GET /dashboard/`: the built dashboard  
 
-There is no login and no CORS: trusted home network only.
+HTTP basic auth with `APP_PASSWORD` when it is set (`pi_setup.sh` generates one; the Pi itself is exempt). No HTTPS and no CORS: trusted home network only.
 
 ### Notifications
 
@@ -115,7 +115,13 @@ Every constant can be overridden with a `BASECAMP_<NAME>` environment variable o
 
 ```bash
 # Install and configure everything (needs ethernet: WiFi becomes the ESP32 hotspot)
-sudo bash pi_setup.sh                 # --no-hotspot leaves WiFi alone
+sudo bash pi_setup.sh                 # --no-hotspot leaves WiFi alone, --offline skips the cable check
+
+# Check every wired part and say what to do about each fault
+venv/bin/python3 server/selftest.py
+
+# Flash an ESP32 node (prebuilt firmware)
+python firmware/flash.py --port PORT --node-id 1
 
 # Services installed from systemd/
 systemctl status 'basecamp-*'
@@ -139,4 +145,5 @@ python morning/app.py                # http://localhost:5000/dashboard/
 
 - Design decisions are recorded in `docs/adr/`; ADR-013 (data integrity) and ADR-014 (analysis rules) cover the software. Update them when a decision changes.
 - Tests live next to the code (`server/test_*.py`, `pipeline/test_*.py`); tests that span modules are in `tests/`. Fixtures are in `conftest.py`.
+- The enclosure (ADR-016) is drawn in 3D Builds. `hardware/enclosure/source/` is a copy of its text files, `print/` and `step/` are exports: change the model first, then export again.
 - `data/` holds personal biometric data. Never commit anything from it.

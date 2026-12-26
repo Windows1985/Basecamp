@@ -1,7 +1,7 @@
 # ADR-012: Enclosure v4 - Magnetic Lid, Hub Deletion, and Hotspot Networking
 
 **Date:** 2026-06-12
-**Status:** Accepted
+**Status:** Superseded by ADR-016 for the enclosure and ADR-017 for the node positions; the hotspot network still applies
 
 ---
 

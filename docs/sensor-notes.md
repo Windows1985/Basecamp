@@ -4,19 +4,17 @@ Calibration quirks, known offsets, and environmental effects for the Basecamp se
 
 ---
 
-## CO2 lag (SCD40)
+## CO2 lag
 
-The SCD40 chimney equilibrates by diffusion plus passive stack effect. Expect 5-15 minutes of lag behind room CO2 changes. This is acceptable for overnight trend logging; the slow drift of room CO2 during sleep is the signal of interest, not step changes.
-
-The chimney uses low intake vents (base-level floor slots) and exhausts through the rear wall. The labyrinth-seal plug on the lid side blocks bulk airflow while allowing the sensor to equilibrate over the measurement timescale. Do not enlarge the chimney vents to speed up equilibration -- this would also increase RH variation and condensation risk for the fragile SCD40 PCB.
+The puck is open on both sides and below, so it follows the room within a few minutes. CO2 in a bedroom changes over hours, so that does not matter. What does matter is a second source: breath from less than half a metre away shows up as spikes. Keep the puck out of it.
 
 ---
 
-## Temperature offset calibration (SHT40)
+## Temperature offset
 
-The sensor zone runs approximately 0.5-1 degC above ambient due to ESP32 and general enclosure warmth. The offset is stable because the v4 ventilation architecture guarantees air flows room->sensor->compute->out, never compute->sensor (see Ventilation section below). The sensor-zone readings are upstream of the Pi heat source; only the two ESP32 nodes contribute warmth to the sensor zone.
+The sensors are in their own case, away from the Pi, so the reading should be close to the room's. The CO2 and air quality sensors next to it give off well under 0.1 W together.
 
-Calibrate against a reference thermometer on the first night and set `BASECAMP_TEMP_OFFSET_C` in `basecamp.env`. The value is subtracted from the reading: if the SHT40 shows 21.8 and the reference 21.0, set 0.8. The adaptive threshold system absorbs a stable bias; what matters is consistency, not absolute accuracy.
+Compare with a thermometer you trust after an hour. If there is a steady difference, set `BASECAMP_TEMP_OFFSET_C` in `basecamp.env`. The value is subtracted from the reading: if the puck shows 21.8 and the thermometer 21.0, set 0.8.
 
 ---
 
@@ -30,7 +28,7 @@ The index is relative: 100 is the average of roughly the past day in this room a
 
 ## Screen rotation
 
-The 2.8" ILI9341 display is mounted in the screen pod with the cable at the bottom. The pod tilts 19 degrees toward the bed. If the picture is upside down after assembly, set `BASECAMP_SCREEN_ROTATION=180` in `basecamp.env` (valid values: 0 and 180; the layout is portrait). If taps land in the wrong place, adjust `TOUCH_SWAP_XY`, `TOUCH_INVERT_X` and `TOUCH_INVERT_Y` the same way.
+The screen lies in the sloped top with its long side from front to back. If the picture is upside down after assembly, set `BASECAMP_SCREEN_ROTATION=180` in `basecamp.env` (valid values: 0 and 180; the layout is portrait). If taps land in the wrong place, adjust `TOUCH_SWAP_XY`, `TOUCH_INVERT_X` and `TOUCH_INVERT_Y` the same way.
 
 ---
 
@@ -40,23 +38,9 @@ If a HEPA air purifier runs in the room, it will reduce CO2 variation (the purif
 
 ---
 
-## Ventilation (v4 architecture)
+## Ventilation
 
-v4 moved ventilation intake from the side walls to the base, and chimney exhaust from the top to the rear wall. The resulting airflow path is:
-
-```
-room air -> base intake slots -> sensor zone -> under-baffle gap -> compute zone -> rear IO opening
-```
-
-Pi warmth drives this flow via natural convection: the Pi heats the compute zone, which draws cooler air from the sensor zone, which draws fresh room air through the base intakes. The direction is guaranteed because the Pi (the largest heat source) sits at the downstream end of the path.
-
-**What this means for sensor readings:**
-
-- Temperature and humidity readings from SHT40 represent upstream (pre-Pi) room air. They are not contaminated by Pi heat.
-- CO2 readings from the SCD40 chimney also sample upstream air; the chimney has its own dedicated base floor slot.
-- VOC readings from SGP40 may capture a small contribution from ESP32 node outgassing, but this is a stable bias that calibrates out.
-
-Left and right walls are blank in v4 (left wall has only the ESP32 USB service slot and the Pi power slot; right wall is blank). This eliminates side-wall cross-drafts that could disrupt the vertical convection path.
+The bedside unit holds only the Pi and parts that do not mind warmth. Air enters through the floor, passes the Pi and leaves through the slots at the top of the back. Keep both free: do not push the unit against a wall and do not stand it on a cloth. `vcgencmd measure_temp` on the Pi should stay below 75 °C.
 
 ---
 
@@ -84,12 +68,12 @@ If the RTC time drifts more than a few minutes per week, the CR2032 battery may 
 
 ---
 
-## Radar and antenna membranes
+## Radar behind the wall
 
-The front face uses 1mm PLA membranes over the HLK-LD2410C radar aperture (24 x 17mm) and the ESP32 antenna window (18 x 14mm). PLA at 1mm is effectively transparent at 2.4GHz and 24GHz. Do not remove the membranes to "improve signal" -- they protect the sensors and the open-hole aesthetics are worse.
+The radar looks through the full front wall. Plastic a few millimetres thick costs less than 1 dB at 24 GHz; what matters more is the distance between the two, because the wall's reflection can disturb the receiver. The rails hold the radar 6.2 mm behind the wall, half a wavelength, where that is smallest. Do not paint the front with metallic paint.
 
 ---
 
-## INMP441 mic funnel
+## Microphone opening
 
-The v4 enclosure adds a O6->O2.5 waveguide in the front wall behind the INMP441 mounting position. The funnel maintains acoustic directionality toward the bed while reducing susceptibility to near-field noise from the enclosure interior. Mount the INMP441 flush against the funnel opening; foam tape secures the rear face.
+A pinhole in the front leads through a small horn to the sound port. The board slides in with its port against the horn. If recordings are very quiet, look whether the pinhole is clear.

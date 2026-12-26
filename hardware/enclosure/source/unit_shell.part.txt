@@ -1,0 +1,116 @@
+partdown 3
+part "Bedside unit shell" {
+  material "PETG"
+  color "#F2F2EF"
+  made by print(walls: 3, infill: 20)
+  or made by print(process: "SLS"), material "PA12"
+  or made by print(process: "MJF"), material "PA12"
+
+  param width = 67 mm in 67..80 mm "Width"
+  param depth = 103 mm in 103..115 mm "Depth"
+  param lean = 12 deg in 8..14 deg "Slope of the top"
+  param wall = 2.4 mm in 2..3 mm "Wall thickness"
+  param corner = 12 mm in 6..13 mm "Corner radius"
+  // The middle of the screen lies at this height and this far back.
+  param screen_z = 44 mm in 44..50 mm "Height at the middle of the screen"
+  let screen_y = 4 mm
+  let back = depth - 51 mm
+  let rim = 3 mm
+  // A point of the sloped top, sunk by d at a right angle to it.
+  let sunk = formula(d, is: [0, screen_y + d * sin(lean), screen_z - d * cos(lean)])
+  let out_of_top = [0, -sin(lean), cos(lean)]
+  // The height at y in the middle of the top's thickness, where everything below it ends.
+  let roof = formula(y, is: screen_z + (y - screen_y) * tan(lean) - wall / 2)
+
+  // The body starts 3 above the table, so it seems to float.
+  sketch plan on xy(rim) { outline = rect(width, depth, center: [0, back - depth / 2], corner: corner) }
+  body = extrude(plan, 60 mm)
+  // The sloped top.
+  sketch slope on yz {
+    above = polygon([[-60 mm, screen_z - (60 mm + screen_y) * tan(lean)], [70 mm, screen_z + (70 mm - screen_y) * tan(lean)], [70 mm, 90 mm], [-60 mm, 90 mm]])
+  }
+  top = cut(slope)
+  // why: the top is printed face down, so its edge starts as a 45 degree chamfer and never as a fillet
+  crisp_edge = chamfer(edges(top.wall(above.edge[0]), body.sides), 2 mm)
+  soft_edge = fillet(edges(crisp_edge, body.sides), 4.5 mm)
+  hollow = shell(open: body.bottom, wall: wall)
+
+  // Thicker ends under the top, which the ends of the screen's board rest against.
+  frame ledge_level = place(origin: sunk(5 mm), z: out_of_top, x: [1, 0, 0])
+  sketch ledge_plan on ledge_level { ends = rect(54 mm, 8.6 mm, center: [0, 39.4 mm]) + rect(54 mm, 8.6 mm, center: [0, -39.4 mm]) }
+  ledges = extrude(ledge_plan, 3.2 mm)
+  // Four blocks beside the screen for the tabs that hold it.
+  frame tab_level = place(origin: sunk(6.6 mm), z: out_of_top, x: [1, 0, 0])
+  sketch block_plan on tab_level { blocks = repeat(rect(6 mm, 6.6 mm), at: grid(center: [0, 0], count: [2, 2], step: [56.8 mm, 66 mm])) }
+  blocks = extrude(block_plan, 5 mm)
+  let on_block = formula(x, s, is: [x, screen_y + 6.6 mm * sin(lean) + s * cos(lean), screen_z - 6.6 mm * cos(lean) + s * sin(lean)])
+  right_tab_holes = hole(blocks.start, at: [on_block(28.2 mm, -33 mm), on_block(28.2 mm, 33 mm)], d: 2.1 mm, depth: 5 mm)
+  left_tab_holes = hole(blocks.start, at: [on_block(-28.2 mm, -33 mm), on_block(-28.2 mm, 33 mm)], d: 2.1 mm, depth: 5 mm)
+  // The opening for the glass and its black frame.
+  frame top_level = place(origin: sunk(0), z: out_of_top, x: [1, 0, 0])
+  sketch window_plan on top_level { window = rect(50.6 mm, 70 mm, corner: 0.6 mm) }
+  window = cut(window_plan, depth: 6 mm)
+
+  // Two posts at the front take the screws from below.
+  sketch post_plan on xy(6.4 mm) { posts = repeat(circle(d: 6.5 mm), at: [[-25 mm, -43.2 mm], [25 mm, -43.2 mm]]) }
+  posts = extrude(post_plan, roof(-43.2 mm) - 6.4 mm)
+  // A pad on the front wall for the microphone and the light.
+  sketch pad_plan on xy(5 mm) { pad = rect(24.5 mm, 3.4 mm, center: [-8.25 mm, -47.3 mm]) }
+  pad = extrude(pad_plan, roof(-47 mm) - 5 mm)
+  // Rails that the microphone slides up into.
+  sketch mic_rail_plan on xy(18.5 mm) { rails = rect(2.6 mm, 3.4 mm, center: [-19.2 mm, -44.1 mm]) + rect(2.8 mm, 3.4 mm, center: [-1.8 mm, -44.1 mm]) }
+  mic_rails = extrude(mic_rail_plan, roof(-44 mm) - 18.5 mm)
+  // Rails that the radar slides up into. They hold it 6.2 behind the front wall.
+  // why: 6.2 is half a wavelength at 24 GHz, where the wall reflects least back into the radar
+  sketch radar_rail_plan on xy(8.5 mm) { rail = rect(4 mm, 9.6 mm, center: [22.4 mm, -44.1 mm]) }
+  radar_rail = extrude(radar_rail_plan, roof(-44.1 mm) - 8.5 mm)
+  // This one ends higher, clear of the light.
+  sketch radar_rail_plan_2 on xy(13.7 mm) { rail = rect(4.2 mm, 9.6 mm, center: [4.3 mm, -44.1 mm]) }
+  radar_rail_2 = extrude(radar_rail_plan_2, roof(-44.1 mm) - 13.7 mm)
+  // Short rails at the right for the top edge of the clock board.
+  sketch clock_rail_plan on xy(29.3 mm) { rail = rect(6.2 mm, 3.2 mm, center: [28.4 mm, -8.7 mm]) }
+  clock_rail = extrude(clock_rail_plan, roof(-8.7 mm) - 29.3 mm)
+  sketch clock_rail_plan_2 on xy(29.3 mm) { rail = rect(6.2 mm, 3.2 mm, center: [28.4 mm, 17.7 mm]) }
+  clock_rail_2 = extrude(clock_rail_plan_2, roof(17.7 mm) - 29.3 mm)
+
+  // Slots of the three boards, open below.
+  sketch mic_slot_plan on xy(26.9 mm) { slot = rect(16.8 mm, 1.75 mm, center: [-10.5 mm, -44.725 mm]) }
+  mic_slot = cut(mic_slot_plan, depth: 23 mm)
+  sketch radar_slot_plan on xy(27.1 mm) { slot = rect(16.3 mm, 1.75 mm, center: [13.4 mm, -41.6 mm]) }
+  radar_slot = cut(radar_slot_plan, depth: 23.1 mm)
+  sketch clock_slot_plan on xy(34.7 mm) { slot = rect(1.8 mm, 25.7 mm, center: [27.1 mm, 4.5 mm]) }
+  clock_slot = cut(clock_slot_plan, depth: 30.7 mm)
+  // Room for the solder tails of the microphone's pins.
+  sketch tail_plan on xy(18 mm) { tails = rect(13.8 mm, 1.9 mm, center: [-10.5 mm, -46.45 mm]) }
+  tails = cut(tail_plan, depth: 14 mm)
+  // The pinhole of the microphone, wider inside.
+  frame front_face = place(origin: [0, -51 mm, 0], z: [0, -1, 0], x: [1, 0, 0])
+  pinhole = hole(front_face, at: [-10.5 mm, 21.1 mm], d: 1.2 mm, depth: 8 mm)
+  frame pad_face = place(origin: [0, -45.6 mm, 0], z: [0, 1, 0], x: [1, 0, 0])
+  sketch horn_plan on pad_face { horn = circle(d: 3 mm, center: [-10.5 mm, -21.1 mm]) }
+  horn = cut(horn_plan, depth: 3.6 mm)
+  // why: 0.9 of white plastic stays in front of the light, so the dot shows only when it is on
+  sketch light_plan on pad_face { light = circle(d: 5.2 mm, center: [0, -10.5 mm]) }
+  light = cut(light_plan, depth: 4.5 mm)
+
+  post_holes = hole(posts.start, at: [[-25 mm, 43.2 mm], [25 mm, 43.2 mm]], d: 2.1 mm, depth: 6 mm)
+
+  // The power plug goes in at the right.
+  sketch power_plan on yz(34 mm) { power = rect(13.6 mm, 8 mm, center: [-25.8 mm, 10.4 mm], corner: 3.9 mm) }
+  power = cut(power_plan, depth: 5 mm)
+  // The back is open below for the port panel of the base.
+  sketch notch_plan on xz(-46 mm) { notch = rect(58 mm, 30.2 mm, center: [0, 15.1 mm]) }
+  notch = cut(notch_plan, depth: 20 mm)
+  // Warm air leaves at the back, and the two hooks of the base catch below that.
+  sketch vent_plan on xz(-46 mm) {
+    vents = repeat(slot(from: [0, 39.8 mm], to: [0, 48.2 mm], width: 2.6 mm), at: row(from: [-23 mm, 0], to: [23 mm, 0], count: 11))
+    hooks = rect(5 mm, 3.4 mm, center: [20.8 mm, 34.9 mm]) + rect(5 mm, 3.4 mm, center: [-20.8 mm, 34.9 mm])
+  }
+  vents = cut(vent_plan, depth: 20 mm)
+
+  frame origin = place(origin: [0, 0, 0], z: [0, 0, 1])
+  frame right_tab_seats = axis(right_tab_holes, at: blocks.start, x: [1, 0, 0])
+  frame left_tab_seats = axis(left_tab_holes, at: blocks.start, x: [-1, 0, 0])
+  frame screen_seat = place(origin: sunk(0), z: out_of_top, x: [1, 0, 0])
+  frame print_bed = place(top.wall(above.edge[0]), at: [0, 45 mm, 52.7 mm])
+}

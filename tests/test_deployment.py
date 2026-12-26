@@ -1,4 +1,4 @@
-"""Files that only take effect on the Pi: provisioning, setup script and services."""
+"""Files that only take effect on the Pi: node settings, setup script and services."""
 import configparser
 import csv
 import importlib.util
@@ -14,15 +14,15 @@ ROOT = Path(__file__).parent.parent
 UNITS = sorted((ROOT / "systemd").iterdir())
 
 
-def _provision():
-    spec = importlib.util.spec_from_file_location("provision", ROOT / "firmware/provision.py")
+def _flash():
+    spec = importlib.util.spec_from_file_location("flash", ROOT / "firmware/flash.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 def test_password_with_commas_and_quotes_survives():
-    text = _provision().build_nvs_csv("Net, 1", 'a,b"c d', "192.168.4.1", 5500, 2)
+    text = _flash().build_nvs_csv("Net, 1", 'a,b"c d', "192.168.4.1", 5500, 2)
     values = {row[0]: row[3] for row in csv.reader(io.StringIO(text))}
     assert values["wifi_ssid"] == "Net, 1" and values["wifi_pass"] == 'a,b"c d'
     assert values["node_id"] == "2"
@@ -31,11 +31,12 @@ def test_password_with_commas_and_quotes_survives():
 def test_password_is_read_from_the_settings_file(tmp_path):
     path = tmp_path / "basecamp.env"
     path.write_text("BASECAMP_MOCK_HARDWARE=false\nBASECAMP_AP_PASSWORD=secret=1\n")
-    assert _provision().saved_password(path) == "secret=1"
-    assert _provision().saved_password(tmp_path / "none") is None
+    assert _flash().saved_password(path) == "secret=1"
+    assert _flash().saved_password(tmp_path / "none") is None
 
 
-@pytest.mark.parametrize("script", ["pi_setup.sh", "server/startup.sh", "firmware/flash.sh"])
+@pytest.mark.parametrize("script", [
+    "pi_setup.sh", "server/startup.sh", "firmware/csi_node/build.sh"])
 def test_shell_scripts_parse(script):
     assert b"\r" not in (ROOT / script).read_bytes()
     subprocess.run(["bash", "-n", ROOT / script], check=True)
@@ -81,3 +82,19 @@ def test_boot_settings_are_added_once(tmp_path):
     line = "append_if_missing dtoverlay=disable-bt config.txt > /dev/null;"
     _run_setup_function(tmp_path, line * 2 + "append_if_missing dtparam=i2c_arm=on config.txt")
     assert (tmp_path / "config.txt").read_text() == "dtparam=i2c_arm=on\ndtoverlay=disable-bt\n"
+
+
+@pytest.mark.parametrize("carriers, options, allowed", [
+    ({"eth0": "1", "wlan0": "1"}, "", True),
+    ({"eth0": "0", "wlan0": "1"}, "", False),        # connected over the WiFi that goes away
+    ({"wlan0": "1"}, "", False),
+    ({"eth0": "0", "wlan0": "1"}, "HOTSPOT=0", True),
+    ({"eth0": "0", "wlan0": "1"}, "OFFLINE=1", True),
+])
+def test_setup_does_not_lock_out_a_wifi_user(tmp_path, carriers, options, allowed):
+    for name, carrier in carriers.items():
+        (tmp_path / "net" / name).mkdir(parents=True)
+        (tmp_path / "net" / name / "carrier").write_text(carrier)
+    out = _run_setup_function(
+        tmp_path, f"NET_DIR=net; {options or ':'}; (check_network 2>/dev/null) && echo go || true")
+    assert out.stdout.strip().endswith("go") == allowed

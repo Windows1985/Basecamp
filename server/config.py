@@ -32,7 +32,7 @@ DASHBOARD_DIST = "dashboard/dist"
 # True generates synthetic data everywhere. pi_setup.sh turns it off on the Pi.
 MOCK_HARDWARE = True
 
-# CSI UDP -- must match the target port flashed by firmware/provision.py
+# CSI UDP -- the nodes send here; firmware/flash.py uses the same port
 CSI_UDP_PORT = 5500
 CSI_UDP_HOST = "0.0.0.0"
 
@@ -58,10 +58,6 @@ SILENCE_THRESHOLD = 0.01
 SNORE_THRESHOLD = 0.05
 SNORE_FREQ_LOW = 60
 SNORE_FREQ_HIGH = 500
-
-# Node power: both ESP32 nodes draw from Pi USB-A ports (no hub).
-# Combined peak ~0.8A, within Pi 4's 1.2A USB budget.
-NODE2_USB_POWER = True   # Node 2 powered from Pi USB-A via 5m 20AWG cable
 
 # ---------------------------------------------------------------------------
 # GPIO (BCM numbering). See hardware/wiring.md for the full pin map.
@@ -113,6 +109,7 @@ APP_BASE_URL = ""     # e.g. http://basecamp.local:5000 -- adds a tap-through li
 # ---------------------------------------------------------------------------
 APP_HOST = "0.0.0.0"
 APP_PORT = 5000
+APP_PASSWORD = ""   # empty = no login; pi_setup.sh generates one. Any user name works.
 
 # ---------------------------------------------------------------------------
 # Sleep mode timing (hours are local time)
@@ -155,7 +152,7 @@ STAGING_MIN_NIGHTS_ML = 14
 # Retention -- raw signals are large, derived nightly results are kept forever
 # ---------------------------------------------------------------------------
 AUDIO_RETENTION_DAYS = 7
-CSI_RAW_RETENTION_DAYS = 7    # csi_variance: ~1.1 million rows a night; not backed up
+CSI_RAW_RETENTION_DAYS = 7    # csi_signals: ~1.1 million rows a night; not backed up
 RADAR_RETENTION_DAYS = 60
 BACKUP_RETENTION = 14
 

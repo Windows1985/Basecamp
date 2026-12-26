@@ -19,7 +19,7 @@ The AP runs on a fixed channel (channel 6, 20MHz bandwidth, N-only) so the RF en
 | wlan0 | AP for ESP32 nodes only. SSID: Basecamp-Node (WPA2; pi_setup.sh generates the password and stores it as `BASECAMP_AP_PASSWORD` in `basecamp.env`). Fixed IP 192.168.4.1. No internet routing from this interface to the wider LAN. |
 | eth0 | DHCP client. Internet, NTP, and dashboard access. Phone and laptop reach the dashboard here. |
 
-The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 and a station client on a router's SSID. All internet access requires eth0. This also means that running pi_setup.sh ends any WiFi connection the Pi had: be on ethernet, or use `sudo bash pi_setup.sh --no-hotspot` to leave WiFi alone.
+The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 and a station client on a router's SSID. All internet access requires eth0. This also means that running pi_setup.sh ends any WiFi connection the Pi had: the script therefore stops if no Ethernet cable is connected. Add `--offline` if you will reach the Pi through its own hotspot, or `--no-hotspot` to leave WiFi alone.
 
 ---
 
@@ -28,10 +28,10 @@ The Pi has one radio (combo chip). It cannot be simultaneously an AP on wlan0 an
 **Home (ethernet connected):**
 - Pi's eth0 gets a LAN IP from the home router.
 - Phone on the same LAN opens `http://basecamp.local:5000` (log form) or `http://basecamp.local:5000/dashboard/`, or the same with the Pi's LAN IP.
-- The web app has no login: anyone on that LAN can read it. Do not forward the port.
+- The browser asks for a password: any user name, and `BASECAMP_APP_PASSWORD` from `basecamp.env`. It travels unencrypted, so do not forward the port to the internet.
 
 **Cate School (dorm room, ethernet connected):**
-- Same as home: eth0 on the school LAN, dashboard accessible from any device on the same LAN segment. That includes other people's devices, and there is no login. On a shared network, set `BASECAMP_APP_HOST=192.168.4.1` in `basecamp.env` so that only the Pi's own hotspot can open it.
+- Same as home: eth0 on the school LAN, dashboard accessible from any device on the same LAN segment. The password keeps other people out, but on a shared network somebody could record it, so set `BASECAMP_APP_HOST=192.168.4.1` in `basecamp.env` so that only the Pi's own hotspot can open it.
 - ESP32 nodes connect to Basecamp-Node (wlan0); they do not need internet access.
 
 **No ethernet available:**

@@ -1,0 +1,18 @@
+partdown 3
+part "Touch screen board" {
+  mass 25 g
+  color "#A23B35"
+  bought
+  designation "2.8 inch SPI touch screen 240 x 320, ILI9341 (MSP2807)"
+  // The front of the glass is at Z = 0, and the pins are at +Y.
+  sketch plan on xy(-4 mm) { outline = rect(50 mm, 86 mm) }
+  board = extrude(plan, 1.6 mm, down: true)
+  sketch card_plan on board.end { card = rect(28 mm, 28 mm, center: [0, 6 mm]) }
+  card = extrude(card_plan, 3 mm)
+  color card "#B4B8BD"
+  // rough: the 14 plugs on the pins are drawn as one block
+  sketch pin_plan on board.end { pins = rect(36 mm, 2.5 mm, center: [0, -39.75 mm]) }
+  pins = extrude(pin_plan, 16.5 mm)
+  color pins "#2A2C2F"
+  frame glass_front = place(origin: [0, 0, 0], z: [0, 0, 1])
+}

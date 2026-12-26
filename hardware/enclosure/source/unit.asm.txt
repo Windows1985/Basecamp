@@ -1,0 +1,55 @@
+partdown 3
+assembly "Bedside unit" {
+  use shell = part("unit_shell.part")
+  use base = part("unit_base.part")
+  use screen_frame = part("screen_frame.part")
+  use right_tab = part("screen_tab.part", copies: 2)
+  use left_tab = part("screen_tab.part", copies: 2)
+  use right_tab_screw = part("screw.part", copies: 2)
+  use left_tab_screw = part("screw.part", copies: 2)
+  use pi_screw = part("screw.part", copies: 4)
+  use base_screw = part("screw.part", copies: 2)
+  use foot = part("foot.part", copies: 4)
+  use pi_board = part("pi_board.part")
+  use pi_wires = part("pi_wires.part")
+  use screen_board = part("screen_board.part")
+  use screen_glass = part("screen_glass.part")
+  use radar = part("radar.part")
+  use microphone = part("microphone.part")
+  use clock_board = part("clock_board.part")
+  use light = part("light.part")
+
+  joint base_place = fixed(world, base.origin, same_way: true)
+  joint shell_place = fixed(base.origin, shell.origin, same_way: true)
+
+  // Under the sloped top.
+  joint frame_place = fixed(shell.screen_seat, screen_frame.top, same_way: true)
+  joint glass_place = fixed(shell.screen_seat, screen_glass.glass_front, same_way: true, offset_a: place(origin: [0, 0, -1 mm], z: [0, 0, 1]))
+  joint board_place = fixed(shell.screen_seat, screen_board.glass_front, same_way: true, offset_a: place(origin: [0, 0, -1 mm], z: [0, 0, 1]))
+  joint right_tab_place = fixed(shell.right_tab_seats, right_tab.seat)
+  joint left_tab_place = fixed(shell.left_tab_seats, left_tab.seat)
+  joint right_tab_screw_place = fixed(right_tab.head, right_tab_screw.under_head)
+  joint left_tab_screw_place = fixed(left_tab.head, left_tab_screw.under_head)
+  fit right_tab_threads = threaded(right_tab_screw, shell)
+  fit left_tab_threads = threaded(left_tab_screw, shell)
+
+  // On the base.
+  frame pi_corner = place(origin: [27.4 mm, -37 mm, 7.4 mm], z: [0, 0, 1], x: [0, 1, 0])
+  joint pi_place = fixed(pi_corner, pi_board.corner, same_way: true)
+  joint wire_place = fixed(pi_corner, pi_wires.corner, same_way: true)
+  joint pi_screw_place = fixed(base.pi_seats, pi_screw.under_head, offset_a: place(origin: [0, 0, 1.4 mm], z: [0, 0, 1]))
+  joint base_screw_place = fixed(base.screw_seats, base_screw.under_head)
+  fit pi_threads = threaded(pi_screw, base)
+  fit shell_threads = threaded(base_screw, shell)
+  joint foot_place = fixed(base.foot_seats, foot.glue)
+
+  // In the rails of the shell.
+  frame radar_seat = place(origin: [13.4 mm, -42.4 mm, 5 mm], z: [0, 0, 1])
+  joint radar_place = fixed(radar_seat, radar.foot, same_way: true)
+  frame mic_seat = place(origin: [-10.5 mm, -45.55 mm, 14 mm], z: [0, 0, 1])
+  joint mic_place = fixed(mic_seat, microphone.foot, same_way: true)
+  frame clock_seat = place(origin: [26.3 mm, 4.5 mm, 16.8 mm], z: [0, 0, 1])
+  joint clock_place = fixed(clock_seat, clock_board.foot, same_way: true)
+  frame light_seat = place(origin: [0, -50 mm, 10.5 mm], z: [0, 0, 1])
+  joint light_place = fixed(light_seat, light.tip, same_way: true)
+}

@@ -1,0 +1,10 @@
+partdown 3
+part "Jumper plugs on the pin header" {
+  mass 6 g
+  color "#2A2C2F"
+  bought
+  designation "Female jumper wires, 20 cm, 40 pieces"
+  sketch plan on xy(1.4 mm) { plugs = rect(50.8 mm, 5 mm, center: [32.5 mm, 52.5 mm]) }
+  plugs = extrude(plan, 16.5 mm)
+  frame corner = place(origin: [0, 0, 0], z: [0, 0, 1], x: [1, 0, 0])
+}

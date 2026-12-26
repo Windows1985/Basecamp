@@ -96,12 +96,12 @@ def test_prune_keeps_recent_raw_data(db):
     with connect(db) as conn:
         for days in (0, 400):
             ts = utc_iso(utcnow() - timedelta(days=days))
-            conn.execute("INSERT INTO csi_variance (timestamp, node_id, variance_value) "
-                         "VALUES (?, 'n', 1)", (ts,))
+            conn.execute("INSERT INTO csi_signals (timestamp, node_id, level, shape1, shape2, "
+                         "shape3) VALUES (?, 'n', 1, 1, 1, 1)", (ts,))
             conn.execute("INSERT INTO sensor_readings (timestamp, co2_ppm) VALUES (?, 500)", (ts,))
     batch._step_prune(db)
     with connect(db) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM csi_variance").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM csi_signals").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM sensor_readings").fetchone()[0] == 2
 
 

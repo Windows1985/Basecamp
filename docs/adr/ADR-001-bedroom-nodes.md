@@ -1,5 +1,7 @@
 # ADR-001: 2 bedroom nodes vs 1
 
+> **Position replaced by ADR-017:** both nodes now go on the side opposite the Pi. The reasons for two nodes still hold.
+
 ## Context
 The bedroom sensing zone requires WiFi CSI nodes to detect breathing rate, heart rate proxy, and sleep stages overnight. The question is whether one node is sufficient or whether two nodes provide meaningful improvement.
 
