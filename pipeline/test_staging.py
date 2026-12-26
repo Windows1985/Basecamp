@@ -2,12 +2,10 @@
 Tests for pipeline/staging.py — the three-class sleep stage classifier.
 
 Run:  python pipeline/test_staging.py
-All 7 tests must pass.
 """
 import os
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -17,30 +15,17 @@ _cfg.MOCK_HARDWARE = True
 import numpy as np
 from server.db import init_db, get_connection, migrate_schema
 from pipeline.staging import (
-    WAKE, DEEP, LIGHT_REM,
-    _heuristic_single, _apply_deep_run, _apply_smoothing,
-    _apply_min_duration, _compute_regularity,
+    WAKE, DEEP, LIGHT_REM, _heuristic_single, _apply_deep_run, _apply_smoothing,
+    _compute_regularity,
     classify_session, retrain_staging_model,
-    _load_windows,
+    _model_path, _sleep_onset,
 )
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-_PASS = 0
-_FAIL = 0
-
-
 def _assert(cond, label, detail=""):
-    global _PASS, _FAIL
-    if cond:
-        print(f"  PASS  {label}")
-        _PASS += 1
-    else:
-        msg = f"  FAIL  {label}"
-        if detail:
-            msg += f" — {detail}"
-        print(msg)
-        _FAIL += 1
+    print(f"  {'PASS' if cond else 'FAIL'}  {label}")
+    assert cond, f"{label} — {detail}" if detail else label
 
 
 def _make_db():
@@ -100,12 +85,14 @@ def _insert_radar(db_path, bed_entry_ts, bed_exit_ts):
     conn = get_connection(db_path)
     try:
         conn.execute(
-            "INSERT INTO radar_events (timestamp, event_type, presence, still_distance, moving_distance) "
+            "INSERT INTO radar_events "
+            "(timestamp, event_type, presence, still_distance, moving_distance) "
             "VALUES (?, 'bed_entry', 1, 0.5, 0.0)",
             (bed_entry_ts,),
         )
         conn.execute(
-            "INSERT INTO radar_events (timestamp, event_type, presence, still_distance, moving_distance) "
+            "INSERT INTO radar_events "
+            "(timestamp, event_type, presence, still_distance, moving_distance) "
             "VALUES (?, 'bed_exit', 0, 0.0, 1.5)",
             (bed_exit_ts,),
         )
@@ -160,7 +147,7 @@ def test_heuristic_deep():
     ]
     br_arr = np.array([w["br"] for w in windows])
 
-    raw_stages, deep_cands, _ = [], [], []
+    raw_stages, deep_cands = [], []
     for i, w in enumerate(windows):
         reg = _compute_regularity(br_arr, i)
         stg, pr, dc = _heuristic_single(w, reg)
@@ -172,7 +159,7 @@ def test_heuristic_deep():
 
     deep_count = sum(1 for s in heuristic if s == DEEP)
     _assert(deep_count >= 6,
-            f"At least 6 of 8 consecutive windows classified DEEP",
+            "At least 6 of 8 consecutive windows classified DEEP",
             f"deep={deep_count}, stages={heuristic}")
 
 
@@ -220,7 +207,7 @@ def test_full_session():
     db_path = _make_db()
 
     from pipeline.simulate import simulate_night
-    session_id = simulate_night(quality=0.8, db_path=db_path)
+    session_id = simulate_night(quality=0.8, db_path=db_path, seed=0)
 
     metrics = classify_session(session_id, db_path)
 
@@ -236,7 +223,7 @@ def test_full_session():
         # classifier underestimates relative to ground truth.  We verify that
         # some deep sleep is detected (>2%) and it is not implausibly large (<35%).
         _assert(0.02 <= dp <= 0.35,
-                f"deep_sleep_proportion detected (>2%, realistic ceiling <35%)",
+                "deep_sleep_proportion detected (>2%, realistic ceiling <35%)",
                 f"got {dp:.3f}")
         _assert(aw >= 0,
                 "awakening_count >= 0",
@@ -292,9 +279,7 @@ def test_ml_retrain():
     _assert(result is True,
             "retrain_staging_model returned True")
 
-    model_path = os.path.join(os.path.dirname(__file__), "..", "data", "staging_model.pkl")
-    _assert(os.path.exists(os.path.abspath(model_path)),
-            "data/staging_model.pkl created")
+    _assert(os.path.exists(_model_path()), "staging_model.pkl created")
 
     os.unlink(db_path)
 
@@ -308,7 +293,7 @@ def test_batch_integration():
     from pipeline.simulate import simulate_night
     from pipeline.batch import run_pipeline
 
-    session_id = simulate_night(quality=0.8, db_path=db_path)
+    session_id = simulate_night(quality=0.8, db_path=db_path, seed=0)
     summary    = run_pipeline(session_id=session_id, db_path=db_path)
 
     # sleep_stages rows must exist
@@ -342,18 +327,25 @@ def test_batch_integration():
     os.unlink(db_path)
 
 
+# ── Test 8: Sleep onset ───────────────────────────────────────────────────────
+
+def test_onset_needs_five_minutes_of_sleep():
+    awake_with_a_pause = [WAKE] * 6 + [LIGHT_REM] * 3 + [WAKE] * 20
+    assert _sleep_onset(awake_with_a_pause + [LIGHT_REM] * 30) == 29
+    assert _sleep_onset([WAKE] * 5) == 5                        # never slept
+    assert _sleep_onset([WAKE] * 5 + [LIGHT_REM] * 3) == 5      # never for long
+
+
+def test_lying_awake_restlessly_is_not_sleep():
+    """Movement just under the threshold for half an hour used to give an onset of 0 min."""
+    window = {"mp": 0.26, "mp_smooth": 0.25, "br": 16.0, "presence": True,
+              "audio_tier": "silence", "still_dist": 0.5, "moving_dist": 0.2}
+    assert _heuristic_single(window, 0.9)[0] == WAKE
+    assert _heuristic_single({**window, "mp_smooth": 0.02}, 0.9)[0] == LIGHT_REM
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    test_heuristic_wake()
-    test_heuristic_deep()
-    test_smoothing()
-    test_rem_estimation()
-    test_full_session()
-    test_ml_retrain()
-    test_batch_integration()
-
-    print(f"\n{'='*50}")
-    print(f"Results: {_PASS} passed, {_FAIL} failed")
-    if _FAIL:
-        sys.exit(1)
+    import pytest
+    sys.exit(pytest.main([__file__, "-v"]))

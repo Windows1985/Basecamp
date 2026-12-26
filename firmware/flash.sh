@@ -7,12 +7,13 @@
 # Example (Windows Git Bash): ./flash.sh 1 COM7
 #
 # Prerequisites: pip install esptool
-# Run from repo root.
 
-set -e
+set -euo pipefail
 
-NODE_ID=$1
-PORT=$2
+cd "$(dirname "$0")/.."
+
+NODE_ID=${1:-}
+PORT=${2:-}
 
 if [[ -z "$NODE_ID" || -z "$PORT" ]]; then
   echo "Usage: ./flash.sh <node_id> <port>"
@@ -26,11 +27,12 @@ if [[ "$NODE_ID" != "1" && "$NODE_ID" != "2" ]]; then
   exit 1
 fi
 
-BUILD_DIR="firmware/active_sta/build"
+# Where the firmware was built; see step 2 of ESP32_SETUP.md
+BUILD_DIR="${BUILD_DIR:-firmware/active_sta/build}"
 
 if [[ ! -f "$BUILD_DIR/esp32-csi-node.bin" ]]; then
   echo "Error: build not found at $BUILD_DIR"
-  echo "Run 'idf.py build' from firmware/active_sta/ first."
+  echo "Run 'idf.py build' there first, or point BUILD_DIR at your build directory."
   exit 1
 fi
 
@@ -54,4 +56,4 @@ python -m esptool \
 
 echo ""
 echo "Flash complete. Now provision Node $NODE_ID:"
-echo "  python firmware/provision.py --port $PORT --node-id $NODE_ID --ssid RuView-24 --password YOUR_PASSWORD --target-ip YOUR_PI_IP"
+echo "  python firmware/provision.py --port $PORT --node-id $NODE_ID"

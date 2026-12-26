@@ -1,20 +1,28 @@
 """
-Touchscreen UI controller for Basecamp -- 240×320 IPS SPI display (ILI9341/ST7789).
+Touchscreen UI for Basecamp -- 240x320 ILI9341 SPI panel with XPT2046 touch.
 
-In mock mode (MOCK_HARDWARE=True) renders to a 480×640 pygame window so the UI
-is fully interactive on a development machine.  All three layouts (IDLE,
-BEDTIME_PROMPT, MORNING) are contained here.
+Layouts are drawn with pygame into a 240x320 portrait surface. In mock mode that
+surface is shown in a desktop window; on the Pi it is sent to the panel over SPI
+with luma.lcd, and SDL itself never needs a display.
 
 sleepmode.py drives this module by calling:
-  screen.tick()                       -- every second (clock / animation update)
-  screen.get_pending_action()         -- every second (returns touch result or None)
+  screen.tick()                -- every second (clock / animation update)
+  screen.get_pending_action()  -- about 20 times a second (touch result or None)
+
+    python server/screen.py --demo   # cycle through the layouts in a window
+    python server/screen.py --test   # on the Pi: colours, text and live touch
 """
+import argparse
+import logging
 import os
 import sys
 import time
-import logging
+from datetime import timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from server import config
+from server.db import connect
+from server.timeutil import local_hhmm, utc_iso, utcnow
 
 log = logging.getLogger("screen")
 
@@ -38,9 +46,9 @@ _ENV_CLR  = _AMBER
 
 
 def _score_color(score: float):
-    if score >= 75:
+    if score >= config.GLOW_GREEN_THRESHOLD:
         return _TEAL
-    if score >= 50:
+    if score >= config.GLOW_AMBER_THRESHOLD:
         return _AMBER
     return _RED
 
@@ -59,6 +67,107 @@ try:
 except ImportError:
     _PIL_OK = False
 
+_DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+           "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _clock_and_date():
+    """('22:41', 'TUE 09 JUN') in local time."""
+    now = time.localtime()
+    return (time.strftime("%H:%M", now),
+            f"{_DAYS[now.tm_wday]} {now.tm_mday:02d} {_MONTHS[now.tm_mon - 1]}")
+
+
+# ── Hardware ──────────────────────────────────────────────────────────────────
+
+class Panel:
+    """The ILI9341 and its backlight, through luma.lcd."""
+
+    def __init__(self):
+        from luma.core.interface.serial import spi
+        from luma.lcd.device import ili9341
+
+        serial = spi(
+            port=config.SCREEN_SPI_PORT, device=config.SCREEN_SPI_DEVICE,
+            gpio_DC=config.SCREEN_DC_PIN, gpio_RST=config.SCREEN_RESET_PIN,
+            bus_speed_hz=32_000_000,
+        )
+        # luma only knows this panel as 320x240 landscape, so show() turns the
+        # picture. gpio_LIGHT must be given: its default is GPIO 18, which is the
+        # microphone's clock.
+        self._device = ili9341(serial, width=320, height=240,
+                               gpio_LIGHT=config.SCREEN_BACKLIGHT_PIN, active_low=False)
+        self._device.backlight(False)
+
+    def show(self, image):
+        """Display a 240x320 RGB image."""
+        turn = 270 if config.SCREEN_ROTATION == 180 else 90
+        self._device.display(image.rotate(turn, expand=True))
+
+    def backlight(self, on):
+        self._device.backlight(bool(on))
+
+    def close(self):
+        self._device.cleanup()
+
+
+class TouchPanel:
+    """XPT2046 resistive touch controller on the second SPI chip select."""
+
+    _READ_X, _READ_Y = 0xD0, 0x90
+    _SAMPLES = 5
+
+    def __init__(self):
+        import RPi.GPIO as GPIO
+        import spidev
+
+        self._gpio = GPIO
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(config.TOUCH_IRQ_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        self._spi = spidev.SpiDev()
+        self._spi.open(config.SCREEN_SPI_PORT, 1 if config.TOUCH_CS_PIN == 7 else 0)
+        self._spi.max_speed_hz = 1_000_000
+        self._down = False
+
+    def _sample(self, command):
+        """Median of several 12-bit conversions; single ones are noisy."""
+        values = []
+        for _ in range(self._SAMPLES):
+            _, high, low = self._spi.xfer2([command, 0, 0])
+            values.append(((high << 8) | low) >> 3)
+        return sorted(values)[self._SAMPLES // 2]
+
+    def poll(self):
+        """(x, y) on the screen once per tap, at the moment the finger lands."""
+        down = self._gpio.input(config.TOUCH_IRQ_PIN) == self._gpio.LOW
+        landed = down and not self._down
+        self._down = down
+        if not landed:
+            return None
+        time.sleep(0.01)   # let the contact settle
+        return raw_to_screen(self._sample(self._READ_X), self._sample(self._READ_Y))
+
+    def close(self):
+        self._spi.close()
+
+
+def raw_to_screen(raw_x, raw_y):
+    """Controller coordinates (0-4095) -> pixel in the 240x320 portrait picture."""
+    if config.TOUCH_SWAP_XY:
+        raw_x, raw_y = raw_y, raw_x
+    fx = (raw_x - config.TOUCH_X_MIN) / (config.TOUCH_X_MAX - config.TOUCH_X_MIN)
+    fy = (raw_y - config.TOUCH_Y_MIN) / (config.TOUCH_Y_MAX - config.TOUCH_Y_MIN)
+    upside_down = config.SCREEN_ROTATION == 180
+    if config.TOUCH_INVERT_X != upside_down:
+        fx = 1 - fx
+    if config.TOUCH_INVERT_Y != upside_down:
+        fy = 1 - fy
+    width, height = config.SCREEN_WIDTH, config.SCREEN_HEIGHT
+    return (int(min(max(fx, 0), 1) * (width - 1)), int(min(max(fy, 0), 1) * (height - 1)))
+
+
+# ── Screen ────────────────────────────────────────────────────────────────────
 
 class BasecampScreen:
     """
@@ -68,6 +177,8 @@ class BasecampScreen:
     ----------
     mock    : True renders to a 2× pygame window; False drives the SPI display
     db_path : SQLite path for IDLE sensor readings (defaults to config.DB_PATH)
+
+    Without pygame, or without the panel, everything still runs but nothing shows.
     """
 
     W = 240
@@ -98,27 +209,20 @@ class BasecampScreen:
 
         # Sensor reading cache for IDLE
         self._last_sensor_mono = 0.0
-        self._sensor_cache     = {}
+        self._sensor_cache     = None
 
         # Action / touch queues
         self._touch_queue    : list = []   # (x, y) from simulate_touch()
         self._pending_actions: list = []   # resolved action strings
 
-        # Hit-rects (240×320 coordinate space)
-        self._not_yet_rect = None
-        self._yes_rect     = None
-        self._log_rect     = None
-
-        # Real-hardware GPIO / SPI
-        self._gpio       = None
-        self._bl_pin     = None
-        self._gpio_ready = False
-        self._spi_device = None
+        # Real hardware; None in mock mode or if it failed to start
+        self._panel = None
+        self._touch = None
+        self._last_frame = None
+        self._fonts = {}
 
         self._init_pygame()
-        self._init_gpio()
-        self._init_spi()
-        self._init_rects()
+        self._init_hardware()
 
     # ── Initialisation ────────────────────────────────────────────────────────
 
@@ -128,152 +232,86 @@ class BasecampScreen:
             self._headless = True
             return
         try:
+            if not self.mock:
+                os.environ["SDL_VIDEODRIVER"] = "dummy"   # the panel is not an SDL display
             _pg.init()
             self._surface = _pg.Surface((self.W, self.H))
             self._surface.fill(_BG)
-
             if self.mock:
-                try:
-                    from server.config import SCREEN_MOCK_SCALE
-                    scale = SCREEN_MOCK_SCALE
-                except (ImportError, AttributeError):
-                    scale = 2
+                scale = config.SCREEN_MOCK_SCALE
                 self._window = _pg.display.set_mode((self.W * scale, self.H * scale))
                 _pg.display.set_caption("Basecamp Display")
-            else:
-                if not os.environ.get("DISPLAY"):
-                    os.environ.setdefault("SDL_VIDEODRIVER", "fbcon")
-                self._window = _pg.display.set_mode((self.W, self.H))
-                _pg.display.set_caption("Basecamp")
-
-            log.info("pygame display initialised (%s)",
-                     "mock 480x640" if self.mock else "240x320")
         except Exception as e:
             log.error("pygame init failed: %s", e)
             self._headless = True
 
-    def _init_gpio(self):
+    def _init_hardware(self):
         if self.mock:
             return
         try:
-            import RPi.GPIO as GPIO
-            from server.config import SCREEN_BACKLIGHT_PIN
-            GPIO.setmode(GPIO.BCM)
-            GPIO.setup(SCREEN_BACKLIGHT_PIN, GPIO.OUT, initial=GPIO.LOW)
-            self._gpio       = GPIO
-            self._bl_pin     = SCREEN_BACKLIGHT_PIN
-            self._gpio_ready = True
-        except Exception:
-            pass
-
-    def _init_spi(self):
-        if self.mock:
-            return
-        try:
-            from luma.lcd.device import ili9341
-            from luma.core.interface.serial import spi
-            from server.config import (
-                SCREEN_SPI_PORT, SCREEN_SPI_DEVICE,
-                SCREEN_DC_PIN, SCREEN_RESET_PIN,
-            )
-            serial = spi(
-                port=SCREEN_SPI_PORT,
-                device=SCREEN_SPI_DEVICE,
-                gpio_DC=SCREEN_DC_PIN,
-                gpio_RST=SCREEN_RESET_PIN,
-                bus_speed_hz=32_000_000,
-            )
-            self._spi_device = ili9341(serial, width=self.W, height=self.H)
-            log.info("luma.lcd ILI9341 SPI display initialised")
+            self._panel = Panel()
         except Exception as e:
-            log.debug("luma.lcd unavailable (%s) -- framebuffer only", e)
-            self._spi_device = None
-
-    def _init_rects(self):
-        if not _PYGAME_OK:
-            return
-        # Hit-rects are pure data -- no display needed
-        self._not_yet_rect = _pg.Rect(20, 170, 200, 50)   # x=20..220, y=170..220
-        self._yes_rect     = _pg.Rect(20, 235, 200, 65)   # x=20..220, y=235..300
-        self._log_rect     = _pg.Rect(0,  265, 240, 55)   # x=0..240,  y=265..320
+            log.error("Display unavailable: %s", e)
+        try:
+            self._touch = TouchPanel()
+        except Exception as e:
+            log.error("Touch unavailable: %s", e)
 
     # ── Font helpers ──────────────────────────────────────────────────────────
 
     def _font(self, size: int, bold: bool = False, mono: bool = False):
-        if not _PYGAME_OK or self._headless:
+        if self._headless:
             return None
-        try:
-            family = "monospace" if mono else "sans"
-            return _pg.font.SysFont(family, size, bold=bold)
-        except Exception:
+        key = (size, bold, mono)
+        if key not in self._fonts:
             try:
-                return _pg.font.Font(None, size)
+                self._fonts[key] = _pg.font.SysFont(
+                    "dejavusansmono,monospace" if mono else "dejavusans,sans", size, bold=bold)
             except Exception:
-                return None
+                self._fonts[key] = _pg.font.Font(None, size)
+        return self._fonts[key]
 
     # ── Backlight ─────────────────────────────────────────────────────────────
 
+    def _set_backlight(self, on):
+        self._backlight = on
+        if self.mock:
+            print(f"[BACKLIGHT {'ON' if on else 'OFF'}]")
+        elif self._panel:
+            try:
+                self._panel.backlight(on)
+            except Exception as e:
+                log.warning("Backlight error: %s", e)
+
     def turn_on(self):
         """Switch backlight on."""
-        self._backlight = True
-        if self.mock:
-            print("[BACKLIGHT ON]")
-            return
-        if self._gpio_ready:
-            try:
-                self._gpio.output(self._bl_pin, self._gpio.HIGH)
-            except Exception as e:
-                log.debug("Backlight ON error: %s", e)
+        self._set_backlight(True)
 
     def turn_off(self):
         """Switch backlight off and clear display to black."""
-        self._backlight = False
-        if self.mock:
-            print("[BACKLIGHT OFF]")
-        elif self._gpio_ready:
-            try:
-                self._gpio.output(self._bl_pin, self._gpio.LOW)
-            except Exception as e:
-                log.debug("Backlight OFF error: %s", e)
-        if not self._headless and self._surface:
-            try:
-                self._surface.fill(_BG)
-                self._flush()
-            except Exception:
-                pass
+        self._set_backlight(False)
+        self._current_layout = None
+        if not self._headless:
+            self._surface.fill(_BG)
+            self._flush()
 
     # ── Display flush ─────────────────────────────────────────────────────────
 
     def _flush(self):
-        """Push the 240×320 surface to the window (and SPI device on real hardware)."""
-        if self._headless or not self._surface or not self._window:
+        """Push the 240x320 surface to the window or the panel."""
+        if self._headless:
             return
         try:
-            if self.mock:
-                try:
-                    from server.config import SCREEN_MOCK_SCALE
-                    scale = SCREEN_MOCK_SCALE
-                except (ImportError, AttributeError):
-                    scale = 2
-                scaled = _pg.transform.scale(self._surface, (self.W * scale, self.H * scale))
-                self._window.blit(scaled, (0, 0))
-            else:
-                self._window.blit(self._surface, (0, 0))
-                self._flush_spi()
-            _pg.display.flip()
+            if self._window:
+                _pg.transform.scale(self._surface, self._window.get_size(), self._window)
+                _pg.display.flip()
+            elif self._panel and _PIL_OK:
+                raw = _pg.image.tostring(self._surface, "RGB")
+                if raw != self._last_frame:   # a full frame takes ~60 ms on the SPI bus
+                    self._panel.show(_PILImage.frombytes("RGB", (self.W, self.H), raw))
+                    self._last_frame = raw
         except Exception as e:
-            log.debug("Flush error: %s", e)
-
-    def _flush_spi(self):
-        """Send 240×320 surface to SPI display via Pillow bridge."""
-        if not _PIL_OK or not self._spi_device:
-            return
-        try:
-            raw = _pg.image.tostring(self._surface, "RGB")
-            img = _PILImage.frombytes("RGB", (self.W, self.H), raw)
-            self._spi_device.display(img)
-        except Exception as e:
-            log.debug("SPI flush error: %s", e)
+            log.warning("Flush error: %s", e)
 
     # ── Drawing primitives ────────────────────────────────────────────────────
 
@@ -302,55 +340,47 @@ class BasecampScreen:
         except Exception:
             pass
 
-    def _truncate(self, text: str, font, max_px: int) -> str:
-        """Trim text to fit within max_px pixels wide."""
-        if font is None:
-            return text[:24]
-        try:
-            while len(text) > 1 and font.size(text)[0] > max_px:
-                text = text[:-1]
-            return text
-        except Exception:
-            return text[:24]
+    def _wrap(self, text: str, font, max_px: int, max_lines: int) -> list:
+        """Break text into at most max_lines lines, ending in '...' if it was cut."""
+        lines, line, words = [], "", str(text).split()
+        for word in words:
+            candidate = f"{line} {word}".strip()
+            if not line or font.size(candidate)[0] <= max_px:
+                line = candidate
+                continue
+            if len(lines) == max_lines - 1:
+                while line and font.size(line + "...")[0] > max_px:
+                    line = line[:-1]
+                return lines + [line + "..."]
+            lines.append(line)
+            line = word
+        return lines + [line]
 
     # ── Sensor data ───────────────────────────────────────────────────────────
 
     def _sensor_values(self):
-        """Return (co2_ppm, temp_c, humidity_pct) from DB (30 s cache) or defaults."""
-        mono = time.monotonic()
-        if mono - self._last_sensor_mono < 30.0 and self._sensor_cache:
-            c = self._sensor_cache
-            return c["co2"], c["temp"], c["hum"]
-        self._last_sensor_mono = mono
+        """
+        Latest (co2_ppm, temp_c, humidity_pct), re-read every 30 s.
 
-        db = self._db_path
-        if db is None:
+        None for anything missing or older than 10 minutes: a stopped logger must
+        show as dashes, not as yesterday's air.
+        """
+        mono = time.monotonic()
+        if self._sensor_cache is None or mono - self._last_sensor_mono >= 30.0:
+            self._last_sensor_mono = mono
+            self._sensor_cache = (None, None, None)
             try:
-                from server.config import DB_PATH
-                db = DB_PATH
-            except Exception:
-                return 400.0, 20.0, 50.0
-        try:
-            from server.db import get_connection
-            conn = get_connection(db)
-            try:
-                row = conn.execute(
-                    "SELECT co2_ppm, temperature, humidity "
-                    "FROM sensor_readings ORDER BY timestamp DESC LIMIT 1"
-                ).fetchone()
-            finally:
-                conn.close()
-            if row:
-                self._sensor_cache = {
-                    "co2":  float(row["co2_ppm"]    or 400),
-                    "temp": float(row["temperature"] or 20.0),
-                    "hum":  float(row["humidity"]    or 50.0),
-                }
-                c = self._sensor_cache
-                return c["co2"], c["temp"], c["hum"]
-        except Exception:
-            pass
-        return 400.0, 20.0, 50.0
+                with connect(self._db_path or config.DB_PATH) as conn:
+                    row = conn.execute(
+                        "SELECT co2_ppm, temperature, humidity FROM sensor_readings "
+                        "WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 1",
+                        (utc_iso(utcnow() - timedelta(minutes=10)),),
+                    ).fetchone()
+                if row:
+                    self._sensor_cache = tuple(row)
+            except Exception as e:
+                log.debug("Sensor read failed: %s", e)
+        return self._sensor_cache
 
     # ── Layout: IDLE ──────────────────────────────────────────────────────────
 
@@ -366,12 +396,7 @@ class BasecampScreen:
             surf = self._surface
             surf.fill(_BG)
 
-            now     = time.localtime()
-            _DAYS   = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
-            _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-                       "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
-            time_str = time.strftime("%H:%M", now)
-            date_str = f"{_DAYS[now.tm_wday]} {now.tm_mday:02d} {_MONTHS[now.tm_mon - 1]}"
+            time_str, date_str = _clock_and_date()
 
             f_time  = self._font(48, bold=True, mono=True)
             f_date  = self._font(11)
@@ -388,12 +413,15 @@ class BasecampScreen:
 
             # Sensor values
             co2, temp, hum = self._sensor_values()
-            co2_clr  = _WHITE if co2 <= 800 else (_AMBER if co2 <= 1200 else _RED)
-            temp_clr = _WHITE if 18 <= temp <= 21 else _AMBER
+            co2_clr = _WHITE if (co2 or 0) <= 800 else (_AMBER if co2 <= 1200 else _RED)
+            temp_clr = _WHITE if temp is None or 18 <= temp <= 21 else _AMBER
 
-            cols   = (60, 120, 180)
+            def show(value, spec, unit=""):
+                return "--" if value is None else f"{value:{spec}}{unit}"
+
+            cols   = (45, 120, 195)
             labels = ("CO2", "TEMP", "HUM")
-            vals   = (f"{co2:.0f}", f"{temp:.1f}c", f"{hum:.0f}%")
+            vals   = (show(co2, ".0f"), show(temp, ".1f", "°"), show(hum, ".0f", "%"))
             colors = (co2_clr, temp_clr, _WHITE)
 
             for cx, lbl, val, clr in zip(cols, labels, vals, colors):
@@ -425,12 +453,7 @@ class BasecampScreen:
             surf = self._surface
             surf.fill(_BG)
 
-            now     = time.localtime()
-            _DAYS   = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
-            _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-                       "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
-            time_str = time.strftime("%H:%M", now)
-            date_str = f"{_DAYS[now.tm_wday]} {now.tm_mday:02d} {_MONTHS[now.tm_mon - 1]}"
+            time_str, date_str = _clock_and_date()
 
             f_time = self._font(48, bold=True, mono=True)
             f_date = self._font(11)
@@ -477,252 +500,212 @@ class BasecampScreen:
         """
         Render the MORNING layout.
 
-        session_data keys: score, duration_hours, bed_entry, bed_exit,
-        architecture_score, continuity_score, breathing_score, environment_score,
-        positive_factors, negative_factors.
+        session_data keys: score, duration_hours, bed_entry, bed_exit (stored UTC
+        timestamps), architecture_score, continuity_score, breathing_score,
+        environment_score, positive_factors, negative_factors, message.
 
-        If score is None: show loading state with animated dots.
+        Without a score: the loading animation, or `message` if there is one.
         """
         self._current_layout = "morning"
         self._session_data   = session_data
         self._score          = session_data.get("score")
-        self._loading        = self._score is None
+        self._loading        = self._score is None and not session_data.get("message")
         self._render_morning()
 
     def update_morning_score(self, score, session_data: dict):
-        """Switch from loading state to score display once batch pipeline completes."""
-        self._score          = score
-        self._session_data   = session_data
-        self._loading        = False
-        self._current_layout = "morning"
-        self._render_morning()
+        """Switch from the loading state to the result once the pipeline is done."""
+        self.show_morning({"message": "No score for this night", **session_data, "score": score})
 
     def _render_morning(self):
         if self._headless:
             return
         try:
-            if self._loading:
-                self._render_morning_loading()
+            self._surface.fill(_BG)
+            if self._score is None:
+                self._render_morning_without_score()
             else:
                 self._render_morning_score()
+            self._flush()
         except Exception as e:
             log.error("MORNING render error: %s", e)
 
-    def _render_morning_loading(self):
-        surf = self._surface
-        surf.fill(_BG)
+    def _times(self):
+        d = self._session_data
+        return f"{local_hhmm(d.get('bed_entry'))} - {local_hhmm(d.get('bed_exit'))}"
 
-        f_calc = self._font(16)
-        f_dot  = self._font(20)
-        f_dur  = self._font(13)
-
-        self._text(surf, "Calculating...", f_calc, _MUTED, center=(self.W // 2, 130))
-
-        # One dot cycles: frame 0→1→2→...
-        dots = ("* . .", ". * .", ". . *")
-        self._text(surf, dots[self._dot_idx % 3], f_dot, _TEAL, center=(self.W // 2, 162))
-
+    def _render_morning_without_score(self):
+        surf, mid = self._surface, self.W // 2
+        if self._loading:
+            self._text(surf, "Calculating...", self._font(16), _MUTED, center=(mid, 130))
+            for i in range(3):
+                _pg.draw.circle(surf, _TEAL if i == self._dot_idx else _BORDER,
+                                (mid - 20 + 20 * i, 162), 4)
+        else:
+            font = self._font(15)
+            for i, line in enumerate(
+                    self._wrap(self._session_data["message"], font, self.W - 40, 3)):
+                self._text(surf, line, font, _AMBER, center=(mid, 120 + 20 * i))
         dur = self._session_data.get("duration_hours")
         if dur is not None:
-            self._text(surf, f"{float(dur):.1f}h sleep", f_dur, _MUTED,
-                       center=(self.W // 2, 195))
-        self._flush()
+            self._text(surf, f"{float(dur):.1f}h in bed", self._font(14), _WHITE,
+                       center=(mid, 200))
+            self._text(surf, self._times(), self._font(12), _MUTED, center=(mid, 222))
 
     def _render_morning_score(self):
         surf = self._surface
-        surf.fill(_BG)
         d = self._session_data
+        f_small = self._font(11)
 
-        f_big   = self._font(72, bold=True, mono=True)
-        f_lbl   = self._font(10)
-        f_dur   = self._font(14, mono=True)
-        f_times = self._font(11)
-        f_clbl  = self._font(9)
-        f_cval  = self._font(20, mono=True)
-        f_fact  = self._font(10)
-        f_hint  = self._font(9)
+        score = int(round(self._score))
+        self._text(surf, str(score), self._font(72, bold=True, mono=True),
+                   _score_color(score), center=(self.W // 2, 60))
+        self._text(surf, "RECOVERY SCORE", f_small, _MUTED, center=(self.W // 2, 107))
+        _pg.draw.line(surf, _BORDER, (20, 122), (220, 122), 1)
 
-        # Score number -- centred at y=78, colour by range
-        score_n = int(round(self._score)) if self._score is not None else 0
-        s_clr   = _score_color(score_n)
-        self._text(surf, str(score_n), f_big, s_clr, center=(self.W // 2, 78))
+        self._text(surf, f"{float(d.get('duration_hours') or 0):.1f}h", self._font(14, mono=True),
+                   _WHITE, topleft=(20, 130))
+        self._text(surf, self._times(), self._font(12), _MUTED, topright=(220, 131))
 
-        # "RECOVERY SCORE" label
-        self._text(surf, "RECOVERY SCORE", f_lbl, _MUTED, center=(self.W // 2, 125))
-
-        # Separator
-        _pg.draw.line(surf, _BORDER, (20, 140), (220, 140), 1)
-
-        # Sleep info row (y=148)
-        dur     = float(d.get("duration_hours") or 0.0)
-        b_entry = str(d.get("bed_entry", ""))
-        b_exit  = str(d.get("bed_exit",  ""))
-        e_str   = b_entry[11:16] if len(b_entry) > 15 else b_entry[:5]
-        x_str   = b_exit[11:16]  if len(b_exit)  > 15 else b_exit[:5]
-
-        self._text(surf, f"{dur:.1f}h",      f_dur,   _WHITE, topleft=(20, 148))
-        self._text(surf, f"{e_str}-{x_str}", f_times, _MUTED, topright=(220, 148))
-
-        # 2×2 component score grid
         cards = [
-            ("ARCH", d.get("architecture_score", 0), _ARCH_CLR),
-            ("CONT", d.get("continuity_score",   0), _CONT_CLR),
-            ("BRTH", d.get("breathing_score",    0), _BRTH_CLR),
-            ("ENV",  d.get("environment_score",  0), _ENV_CLR),
+            ("SLEEP STAGES", d.get("architecture_score"), _ARCH_CLR),
+            ("CONTINUITY",   d.get("continuity_score"),   _CONT_CLR),
+            ("BREATHING",    d.get("breathing_score"),    _BRTH_CLR),
+            ("BEDROOM",      d.get("environment_score"),  _ENV_CLR),
         ]
-        grid_pos = [(15, 175), (125, 175), (15, 221), (125, 221)]
+        for i, (label, value, color) in enumerate(cards):
+            x, y = 15 + 110 * (i % 2), 155 + 46 * (i // 2)
+            self._rounded_rect(surf, _CARD_BG, _pg.Rect(x, y, 100, 40), radius=4)
+            _pg.draw.rect(surf, color, _pg.Rect(x, y, 3, 40), border_radius=4)
+            self._text(surf, label, self._font(9), _MUTED, topleft=(x + 8, y + 4))
+            self._text(surf, "--" if value is None else str(int(round(value))),
+                       self._font(18, mono=True), color, topleft=(x + 8, y + 15))
 
-        for (gx, gy), (lbl, val, clr) in zip(grid_pos, cards):
-            card = _pg.Rect(gx, gy, 100, 36)
-            self._rounded_rect(surf, _CARD_BG, card, radius=4)
-            # Left accent border
-            _pg.draw.rect(surf, clr, _pg.Rect(gx, gy, 3, 36), border_radius=4)
-            self._text(surf, lbl, f_clbl, _MUTED, topleft=(gx + 7, gy + 4))
-            val_s = str(int(round(val))) if val is not None else "-"
-            self._text(surf, val_s, f_cval, clr, topleft=(gx + 7, gy + 14))
+        y = 253
+        for mark, factors, color in (("+", d.get("positive_factors"), _TEAL),
+                                     ("-", d.get("negative_factors"), _RED)):
+            if factors:
+                line = self._wrap(f"{mark} {factors[0]}", f_small, self.W - 40, 1)[0]
+                self._text(surf, line, f_small, color, topleft=(20, y))
+                y += 17
+        self._text(surf, "tap here for details", f_small, _MUTED, center=(self.W // 2, 306))
 
-        # Positive / negative factors
-        positives = d.get("positive_factors") or []
-        negatives = d.get("negative_factors") or []
+    # ── Layout: DETAILS ───────────────────────────────────────────────────────
 
-        if positives:
-            pt = self._truncate(str(positives[0]), f_fact, 196)
-            self._text(surf, f"+ {pt}", f_fact, _TEAL, topleft=(20, 265))
-        if negatives:
-            nt = self._truncate(str(negatives[0]), f_fact, 196)
-            self._text(surf, f"- {nt}", f_fact, _RED, topleft=(20, 280))
-
-        self._text(surf, "tap for full log", f_hint, _SECONDARY, topright=(220, 305))
-
-        self._flush()
+    def show_details(self):
+        """The factors behind the score in full. Any tap closes it."""
+        self._current_layout = "details"
+        if self._headless:
+            return
+        try:
+            surf, font, y = self._surface, self._font(12), 14
+            surf.fill(_BG)
+            for title, factors, color in (
+                    ("HELPED", self._session_data.get("positive_factors"), _TEAL),
+                    ("HURT", self._session_data.get("negative_factors"), _RED)):
+                self._text(surf, title, self._font(12, bold=True), color, topleft=(16, y))
+                y += 20
+                for factor in (factors or ["Nothing stood out"])[:3]:
+                    for line in self._wrap(factor, font, self.W - 32, 2):
+                        self._text(surf, line, font, _WHITE, topleft=(16, y))
+                        y += 16
+                    y += 5
+                y += 6
+            if config.APP_BASE_URL:
+                self._text(surf, config.APP_BASE_URL.split("//")[-1], self._font(11), _MUTED,
+                           center=(self.W // 2, 306))
+            self._flush()
+        except Exception as e:
+            log.error("DETAILS render error: %s", e)
 
     # ── Touch / action ────────────────────────────────────────────────────────
 
     def simulate_touch(self, x: int, y: int):
-        """Inject a synthetic touch at (x, y) in 240×320 space -- for tests and mock mode."""
+        """Inject a synthetic touch at (x, y) in 240x320 space -- for tests and mock mode."""
         self._touch_queue.append((x, y))
+
+    def simulate_action(self, action: str):
+        """Inject an already resolved action, e.g. 'yes'."""
+        self._pending_actions.append(action)
 
     def get_pending_action(self):
         """
-        Return the next pending action or None.
+        Return the next action, or None. Non-blocking.
 
-        Checks (in order):
-          1. BEDTIME_PROMPT timeout (300 s)
-          2. Touches injected via simulate_touch()
-          3. Pre-queued actions from previous processing
-          4. Live pygame mouse / QUIT events
-
-        Returns: 'yes' | 'not_yet' | 'dismiss' | 'log' | 'timeout' | None
+        'yes' | 'not_yet' | 'dismiss' | 'log' : a button of the current layout
+        'tap'     : a touch that hit no button, e.g. on a dark screen
+        'timeout' : the bedtime prompt has been up for 5 minutes
         """
-        # 1. Bedtime timeout
+        if self._pending_actions:
+            return self._pending_actions.pop(0)
+        self._read_touches()
+        if self._touch_queue:
+            return self._resolve_touch(*self._touch_queue.pop(0))
+        if self._pending_actions:
+            return self._pending_actions.pop(0)
         if (self._current_layout == "bedtime_prompt"
                 and self._prompt_start_time is not None
                 and time.monotonic() - self._prompt_start_time >= self._BEDTIME_TIMEOUT_S):
             self._current_layout = None
             return "timeout"
-
-        # 2. Injected / simulated touches
-        while self._touch_queue:
-            x, y = self._touch_queue.pop(0)
-            action = self._resolve_touch(x, y)
-            if action:
-                return action
-
-        # 3. Pre-queued (from QUIT events in tick)
-        if self._pending_actions:
-            return self._pending_actions.pop(0)
-
-        # 4. Live pygame events
-        if not self._headless and _PYGAME_OK:
-            return self._poll_pygame()
-
         return None
 
-    def _resolve_touch(self, x: int, y: int):
-        """Map a touch at (x, y) in 240×320 space to an action string."""
-        if self._current_layout == "bedtime_prompt":
-            pt = (x, y)
-            if self._yes_rect and self._yes_rect.collidepoint(pt):
-                return "yes"
-            if self._not_yet_rect and self._not_yet_rect.collidepoint(pt):
-                return "not_yet"
-            # Rect-free fallback (headless / no pygame)
-            if 20 <= x <= 220 and 235 <= y <= 300:
-                return "yes"
-            if 20 <= x <= 220 and 170 <= y <= 220:
-                return "not_yet"
-            return None
-
-        if self._current_layout == "morning":
-            if self._log_rect and self._log_rect.collidepoint((x, y)):
-                return "log"
-            if y >= 265:
-                return "log"
-            return "dismiss"
-
-        return None
-
-    def _poll_pygame(self):
-        """Drain the pygame event queue; return first recognised action."""
-        try:
+    def _read_touches(self):
+        """Move taps from the touch panel or the mock window into the queue."""
+        if self._touch:
+            try:
+                point = self._touch.poll()
+                if point:
+                    self._touch_queue.append(point)
+            except Exception as e:
+                log.warning("Touch read error: %s", e)
+        elif self._window and not self._headless:
+            scale = config.SCREEN_MOCK_SCALE
             for event in _pg.event.get():
                 if event.type == _pg.QUIT:
-                    return "dismiss"
-                if event.type == _pg.MOUSEBUTTONDOWN:
-                    mx, my = event.pos
-                    if self.mock:
-                        try:
-                            from server.config import SCREEN_MOCK_SCALE
-                            scale = SCREEN_MOCK_SCALE
-                        except (ImportError, AttributeError):
-                            scale = 2
-                        x, y = mx // scale, my // scale
-                    else:
-                        x, y = mx, my
-                    action = self._resolve_touch(x, y)
-                    if action:
-                        return action
-        except Exception:
-            pass
-        return None
+                    self._pending_actions.append("dismiss")
+                elif event.type == _pg.MOUSEBUTTONDOWN:
+                    self._touch_queue.append((event.pos[0] // scale, event.pos[1] // scale))
 
-    # ── Tick -- called every second by sleepmode.py ────────────────────────────
+    def _resolve_touch(self, x: int, y: int):
+        """Map a touch at (x, y) in 240x320 space to an action string."""
+        if self._current_layout == "bedtime_prompt" and 20 <= x < 220:
+            if 235 <= y < 300:
+                return "yes"
+            if 170 <= y < 220:
+                return "not_yet"
+        if self._current_layout == "morning":
+            return "log" if y >= 245 and self._score is not None else "dismiss"
+        if self._current_layout == "details":
+            return "dismiss"
+        return "tap"
+
+    # ── Tick -- called every second by sleepmode.py ───────────────────────────
 
     def tick(self):
-        """
-        Advance animations and re-render the current layout.
-        Updates: clock (IDLE/BEDTIME_PROMPT), timeout bar (BEDTIME_PROMPT),
-        loading dots (MORNING loading state).
-        """
-        if self._headless:
-            return
-        try:
-            self._dot_idx = (self._dot_idx + 1) % 3
-
-            if self._current_layout == "idle":
-                self._render_idle()
-            elif self._current_layout == "bedtime_prompt":
-                self._render_bedtime_prompt()
-            elif self._current_layout == "morning" and self._loading:
-                self._render_morning_loading()
-        except Exception as e:
-            log.debug("tick error: %s", e)
+        """Redraw whatever changes by itself: clock, timeout bar, loading dots."""
+        self._dot_idx = (self._dot_idx + 1) % 3
+        if self._current_layout == "idle":
+            self._render_idle()
+        elif self._current_layout == "bedtime_prompt":
+            self._render_bedtime_prompt()
+        elif self._current_layout == "morning" and self._loading:
+            self._render_morning()
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
 
     def cleanup(self):
-        """Turn off backlight, release GPIO, quit pygame."""
+        """Turn off the backlight and release the hardware and pygame."""
         self.turn_off()
-        if self._gpio_ready:
-            try:
-                self._gpio.cleanup()
-            except Exception:
-                pass
-        if not self._headless and _PYGAME_OK:
-            try:
-                _pg.quit()
-            except Exception:
-                pass
+        for device in (self._panel, self._touch):
+            if device:
+                try:
+                    device.close()
+                except Exception as e:
+                    log.debug("Cleanup error: %s", e)
+        self._panel = self._touch = None
+        if not self._headless:
+            _pg.quit()
+        self._fonts.clear()
         self._headless = True
 
 
@@ -749,13 +732,7 @@ class AutoWake:
 
     def __init__(self, screen: BasecampScreen, idle_timeout_s: int = None):
         self._screen  = screen
-        if idle_timeout_s is None:
-            try:
-                from server.config import SCREEN_IDLE_TIMEOUT_S
-                idle_timeout_s = SCREEN_IDLE_TIMEOUT_S
-            except (ImportError, AttributeError):
-                idle_timeout_s = 60
-        self._timeout   = idle_timeout_s
+        self._timeout   = config.SCREEN_IDLE_TIMEOUT_S if idle_timeout_s is None else idle_timeout_s
         self._state     = self.IDLE
         self._wake_mono = None   # monotonic time when AWAKE state was entered
 
@@ -784,87 +761,88 @@ class AutoWake:
             self._screen.turn_off()
 
 
-# ── Demo mode entry point ─────────────────────────────────────────────────────
+# ── Command line ──────────────────────────────────────────────────────────────
+
+_DEMO_SESSION = {
+    "score": 74,
+    "duration_hours": 7.2,
+    "bed_entry": "2026-06-09T22:00:00",
+    "bed_exit": "2026-06-10T05:12:00",
+    "architecture_score": 72,
+    "continuity_score": 81,
+    "breathing_score": 68,
+    "environment_score": 79,
+    "positive_factors": ["Fell asleep in 9 minutes", "No breathing pauses detected",
+                         "Bedroom was comfortable at 19.1°C"],
+    "negative_factors": ["CO2 peaked at 1380ppm at 4:10am (target: under 1000ppm)",
+                         "REM sleep was low at an estimated 14% of sleep (target: 25%)"],
+}
+
+
+def run_demo(screen, seconds=4.0):
+    """Cycle through all layouts until interrupted."""
+    layouts = [
+        ("IDLE", screen.show_idle),
+        ("BEDTIME", screen.show_bedtime_prompt),
+        ("LOADING", lambda: screen.show_morning({**_DEMO_SESSION, "score": None})),
+        ("MORNING", lambda: screen.show_morning(_DEMO_SESSION)),
+        ("DETAILS", screen.show_details),
+    ]
+    screen.turn_on()
+    while True:
+        for name, show in layouts:
+            print(f"[DEMO] {name}")
+            show()
+            until = time.monotonic() + seconds
+            while time.monotonic() < until:
+                time.sleep(0.5)
+                screen.tick()
+                print_touches(screen)
+
+
+def print_touches(screen):
+    screen._read_touches()
+    while screen._touch_queue:
+        print("[TOUCH] x={} y={}".format(*screen._touch_queue.pop(0)))
+
+
+def run_test(screen):
+    """Wiring check: solid colours, a layout, then print touches until Ctrl-C."""
+    if screen._panel is None:
+        print("The display did not start; see the error above.")
+        return
+    screen.turn_on()
+    for name, color in (("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255))):
+        print(f"The whole screen should be {name}")
+        screen._surface.fill(color)
+        screen._flush()
+        time.sleep(1.5)
+    screen.show_idle()
+    print("The clock should be upright. Tap the corners: top left is about x=0 y=0, "
+          "bottom right x=239 y=319.\nIf they are swapped or mirrored, set "
+          "BASECAMP_TOUCH_SWAP_XY / _INVERT_X / _INVERT_Y. Ctrl-C to stop.")
+    while True:
+        print_touches(screen)
+        time.sleep(0.02)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Basecamp screen controller")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--demo", action="store_true",
+                      help="cycle through all layouts with made-up data")
+    mode.add_argument("--test", action="store_true", help="check the wired panel on the Pi")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+
+    screen = BasecampScreen(mock=config.MOCK_HARDWARE and not args.test)
+    try:
+        run_test(screen) if args.test else run_demo(screen)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        screen.cleanup()
+
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Basecamp screen controller")
-    parser.add_argument(
-        "--demo",
-        action="store_true",
-        help="Cycle through all layouts with hardcoded fake data every 4 seconds",
-    )
-    args = parser.parse_args()
-
-    if args.demo:
-        _DEMO_DATA = {
-            "score": 74,
-            "duration_hours": 7.2,
-            "deep_sleep_pct": 18,
-            "rem_pct": 22,
-            "breathing_rate": 14.2,
-            "co2_peak": 847,
-            "positive_factors": ["consistent sleep timing", "low movement fragmentation"],
-            "negative_factors": ["elevated CO2 in second half"],
-            "persistent_trends": ["deep sleep declining ~3 min/night over 7 nights"],
-        }
-
-        _DEMO_SESSION = {
-            "score": _DEMO_DATA["score"],
-            "duration_hours": _DEMO_DATA["duration_hours"],
-            "bed_entry": "2026-06-09T23:00:00",
-            "bed_exit": "2026-06-10T06:12:00",
-            "architecture_score": 72,
-            "continuity_score": 81,
-            "breathing_score": 68,
-            "environment_score": 79,
-            "positive_factors": _DEMO_DATA["positive_factors"],
-            "negative_factors": _DEMO_DATA["negative_factors"],
-        }
-
-        LAYOUTS = ["IDLE", "MORNING", "LOG"]
-
-        screen = BasecampScreen(mock=True)
-        screen.turn_on()
-
-        # Pre-load morning data
-        screen.show_morning(_DEMO_SESSION)
-
-        try:
-            import time as _time
-            clock = _pg.time.Clock() if _PYGAME_OK else None
-            layout_idx = 0
-            last_switch = _time.monotonic()
-
-            print(f"[DEMO] Starting -- layout: {LAYOUTS[layout_idx]}")
-
-            while True:
-                # Handle quit event
-                if _PYGAME_OK:
-                    for event in _pg.event.get():
-                        if event.type == _pg.QUIT:
-                            raise KeyboardInterrupt
-
-                now = _time.monotonic()
-                if now - last_switch >= 4.0:
-                    layout_idx = (layout_idx + 1) % len(LAYOUTS)
-                    layout_name = LAYOUTS[layout_idx]
-                    print(f"[DEMO] Layout: {layout_name}")
-                    last_switch = now
-
-                    if layout_name == "IDLE":
-                        screen.show_idle()
-                    elif layout_name == "MORNING":
-                        screen.show_morning(_DEMO_SESSION)
-                    elif layout_name == "LOG":
-                        screen.show_bedtime_prompt()
-
-                screen.tick()
-                if clock:
-                    clock.tick(30)
-
-        except KeyboardInterrupt:
-            print("[DEMO] Exiting.")
-        finally:
-            screen.cleanup()
+    main()

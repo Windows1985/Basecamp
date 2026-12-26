@@ -1,221 +1,108 @@
 #!/usr/bin/env python3
 """
-firmware/provision.py
+Write node-specific settings to an ESP32-S3's NVS partition without reflashing.
 
-Write node-specific config to the ESP32-S3's NVS partition without reflashing.
-Flash the same firmware binary to both nodes, then provision each one separately.
+Both nodes run the same firmware; this gives each its own node ID. WiFi password and
+target default to what pi_setup.sh wrote to basecamp.env and to the Pi's hotspot.
 
-Usage:
-    python firmware/provision.py --port COM7 --node-id 1 \\
-        --ssid RuView-24 --password YOUR_PASSWORD \\
-        --target-ip 192.168.1.100 --target-port 5500
+    python firmware/provision.py --port /dev/ttyUSB0 --node-id 1
 
-    python firmware/provision.py --port COM8 --node-id 2
-    (SSID/password/IP are remembered from previous provision — only node-id changes)
-
-Requirements:
-    pip install esptool nvs-partition-gen
-    (nvs-partition-gen is included with ESP-IDF; also installable standalone)
+Requires: pip install esptool esp-idf-nvs-partition-gen
 """
-
 import argparse
 import csv
+import io
+import ipaddress
 import os
-import struct
 import subprocess
 import sys
 import tempfile
 
-# NVS partition address for ESP32-S3 with ESP32-CSI-Tool partition table.
-# Verify against your partition table: idf.py partition-table
-NVS_PARTITION_ADDRESS = "0x9000"
-NVS_PARTITION_SIZE   = "0x6000"   # 24KB default NVS partition
+# ESP-IDF's default partition table. Compare with: idf.py partition-table
+NVS_ADDRESS = "0x9000"
+NVS_SIZE = "0x6000"
 
-# NVS namespace used by ESP32-CSI-Tool for tool-specific config.
-# These keys map to the menuconfig entries the firmware reads at boot.
+# The firmware has to read these keys from this namespace at boot. NVS limits key
+# names to 15 characters.
 NVS_NAMESPACE = "csi_cfg"
 
-# Keys written to NVS. The firmware reads these at boot and overrides
-# the compiled-in Kconfig defaults if present.
-# Key names must be ≤15 characters (NVS limit).
-KEY_SSID        = "wifi_ssid"
-KEY_PASSWORD    = "wifi_pass"
-KEY_TARGET_IP   = "udp_ip"
-KEY_TARGET_PORT = "udp_port"
-KEY_NODE_ID     = "node_id"
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "basecamp.env")
 
 
-def build_nvs_csv(entries: dict) -> str:
-    """
-    Build a CSV string in the format expected by nvs_partition_gen.py.
-    Returns the CSV content as a string.
-    """
-    rows = [["key", "type", "encoding", "value"]]
-    rows.append([NVS_NAMESPACE, "namespace", "", ""])
-    for key, (enc, value) in entries.items():
-        rows.append([key, "data", enc, str(value)])
-
-    lines = []
-    for row in rows:
-        lines.append(",".join(row))
-    return "\n".join(lines) + "\n"
-
-
-def generate_nvs_binary(csv_content: str, output_path: str) -> None:
-    """
-    Call nvs_partition_gen.py to turn the CSV into a binary NVS partition.
-    """
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
-        f.write(csv_content)
-        csv_path = f.name
-
+def saved_password(path=ENV_FILE):
+    """The hotspot password pi_setup.sh generated, if this runs on the Pi."""
     try:
-        result = subprocess.run(
-            [
-                sys.executable, "-m", "esp_idf_nvs_partition_gen",
-                "--input", csv_path,
-                "--output", output_path,
-                "--size", NVS_PARTITION_SIZE,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            # Try the alternative module name
-            result = subprocess.run(
-                [
-                    sys.executable, "-c",
-                    f"from nvs_partition_gen import nvs_part_gen; "
-                    f"nvs_part_gen(['--input', '{csv_path}', '--output', '{output_path}', '--size', '{NVS_PARTITION_SIZE}'])"
-                ],
-                capture_output=True,
-                text=True,
-            )
-        if result.returncode != 0:
-            print("Error generating NVS binary:")
-            print(result.stderr)
-            print()
-            print("Make sure nvs_partition_gen is installed:")
-            print("  pip install esp-idf-nvs-partition-gen")
-            print("Or install ESP-IDF and use its tools.")
-            sys.exit(1)
-    finally:
-        os.unlink(csv_path)
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("BASECAMP_AP_PASSWORD="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return None
 
 
-def flash_nvs(port: str, nvs_binary_path: str) -> None:
-    """
-    Flash the NVS binary partition to the device using esptool.
-    """
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "esptool",
-            "--chip", "esp32s3",
-            "--port", port,
-            "--baud", "460800",
-            "--before", "default-reset",
-            "--after", "hard-reset",
-            "write-flash",
-            "--flash-mode", "dio",
-            "--flash-freq", "80m",
-            NVS_PARTITION_ADDRESS, nvs_binary_path,
-        ],
-        capture_output=False,  # Show output in real time
-    )
-    if result.returncode != 0:
-        print("Error flashing NVS partition.")
-        sys.exit(1)
+def build_nvs_csv(ssid, password, target_ip, target_port, node_id):
+    """Settings in the CSV format of the NVS partition generator."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")   # quotes commas in a password
+    writer.writerows([
+        ["key", "type", "encoding", "value"],
+        [NVS_NAMESPACE, "namespace", "", ""],
+        ["wifi_ssid", "data", "string", ssid],
+        ["wifi_pass", "data", "string", password],
+        ["udp_ip", "data", "string", target_ip],
+        ["udp_port", "data", "u16", target_port],
+        ["node_id", "data", "u8", node_id],
+    ])
+    return out.getvalue()
+
+
+def run(*command):
+    if subprocess.run([sys.executable, "-m", *command]).returncode != 0:
+        sys.exit(f"{command[0]} failed. Is it installed? "
+                 "pip install esptool esp-idf-nvs-partition-gen")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Provision ESP32-S3 CSI node with WiFi credentials and network config.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Full provision of Node 1
-  python firmware/provision.py --port COM7 --node-id 1 \\
-      --ssid RuView-24 --password secret \\
-      --target-ip 192.168.1.100 --target-port 5500
-
-  # Provision Node 2 — only change node-id (re-pass credentials)
-  python firmware/provision.py --port COM8 --node-id 2 \\
-      --ssid RuView-24 --password secret \\
-      --target-ip 192.168.1.100 --target-port 5500
-
-  # Cate School hotspot — update target IP only (Pi hotspot changes the subnet)
-  python firmware/provision.py --port COM7 --node-id 1 \\
-      --ssid Basecamp-Pi --password secret \\
-      --target-ip 10.42.0.1 --target-port 5500
-        """,
-    )
+        description="Give an ESP32-S3 CSI node its ID, WiFi credentials and target.")
     parser.add_argument("--port", required=True,
-        help="Serial port. COM7 (Windows), /dev/ttyUSB0 (Linux), /dev/cu.usbserial-* (Mac)")
+                        help="COM7 (Windows), /dev/ttyUSB0 (Linux), /dev/cu.usbserial-* (Mac)")
     parser.add_argument("--node-id", required=True, type=int, choices=[1, 2],
-        help="Node ID: 1 (left bedside) or 2 (right ledge)")
-    parser.add_argument("--ssid", required=True,
-        help="WiFi SSID. Use RuView-24 at home, Basecamp-Pi at Cate.")
-    parser.add_argument("--password", required=True,
-        help="WiFi password")
-    parser.add_argument("--target-ip", required=True,
-        help="Pi IP address for UDP stream. Check router DHCP or use 10.42.0.1 for Pi hotspot.")
+                        help="1 = in the enclosure, 2 = other side of the bed")
+    parser.add_argument("--ssid", default="Basecamp-Node", help="default: %(default)s")
+    parser.add_argument("--password", default=saved_password(),
+                        help="default: BASECAMP_AP_PASSWORD from basecamp.env")
+    parser.add_argument("--target-ip", type=ipaddress.IPv4Address, default="192.168.4.1",
+                        help="the Pi, as the node sees it (default: %(default)s)")
     parser.add_argument("--target-port", type=int, default=5500,
-        help="UDP port (default: 5500, matches server/config.py)")
+                        help="CSI_UDP_PORT in server/config.py (default: %(default)s)")
     parser.add_argument("--dry-run", action="store_true",
-        help="Print the NVS CSV and exit without flashing")
-
+                        help="build the partition but do not write it to the device")
     args = parser.parse_args()
 
-    # Validate
-    parts = args.target_ip.split(".")
-    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-        print(f"Error: invalid IP address: {args.target_ip}")
-        sys.exit(1)
+    if not args.password:
+        parser.error("no --password given and none found in basecamp.env")
+    if not 8 <= len(args.password) <= 63:
+        parser.error("a WPA2 password has 8 to 63 characters")
+    if not 0 < args.target_port < 65536:
+        parser.error("--target-port must be between 1 and 65535")
 
-    entries = {
-        KEY_SSID:        ("string", args.ssid),
-        KEY_PASSWORD:    ("string", args.password),
-        KEY_TARGET_IP:   ("string", args.target_ip),
-        KEY_TARGET_PORT: ("u16",    args.target_port),
-        KEY_NODE_ID:     ("u8",     args.node_id),
-    }
-
-    csv_content = build_nvs_csv(entries)
-
-    print("NVS config to be written:")
-    print(f"  Node ID:     {args.node_id}")
-    print(f"  SSID:        {args.ssid}")
-    print(f"  Password:    {'*' * len(args.password)}")
-    print(f"  Target IP:   {args.target_ip}")
-    print(f"  Target port: {args.target_port}")
-    print(f"  Port:        {args.port}")
-    print()
-
-    if args.dry_run:
-        print("--- NVS CSV (dry run) ---")
-        print(csv_content)
-        return
-
-    with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
-        nvs_bin_path = f.name
-
-    try:
-        print("Generating NVS binary...")
-        generate_nvs_binary(csv_content, nvs_bin_path)
-
-        print(f"Flashing NVS partition to {args.port}...")
-        print("(Device does not need to be in download mode for NVS-only flash)")
-        print()
-        flash_nvs(args.port, nvs_bin_path)
-
-        print()
-        print(f"Node {args.node_id} provisioned successfully.")
-        print(f"Power-cycle the ESP32 and verify in serial monitor:")
-        print(f"  idf.py monitor --port {args.port}")
-        print(f"Expected: 'CSI streaming active -> {args.target_ip}:{args.target_port}'")
-    finally:
-        if os.path.exists(nvs_bin_path):
-            os.unlink(nvs_bin_path)
+    print(f"Node {args.node_id}: SSID {args.ssid}, streaming to "
+          f"{args.target_ip}:{args.target_port}")
+    with tempfile.TemporaryDirectory() as tmp:       # holds the password; removed afterwards
+        csv_path, bin_path = os.path.join(tmp, "nvs.csv"), os.path.join(tmp, "nvs.bin")
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            f.write(build_nvs_csv(args.ssid, args.password, args.target_ip,
+                                  args.target_port, args.node_id))
+        run("esp_idf_nvs_partition_gen", "generate", csv_path, bin_path, NVS_SIZE)
+        if args.dry_run:
+            print(f"Built {os.path.getsize(bin_path)} bytes; nothing written (dry run).")
+            return
+        run("esptool", "--chip", "esp32s3", "--port", args.port, "--baud", "460800",
+            "write-flash", NVS_ADDRESS, bin_path)
+    print(f"Node {args.node_id} is provisioned. Power-cycle it and check that packets "
+          "arrive: http://<pi>:5000/health lists the csi service.")
 
 
 if __name__ == "__main__":

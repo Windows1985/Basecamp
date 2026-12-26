@@ -1,0 +1,19 @@
+[Unit]
+Description=Basecamp WiFi CSI receiver
+After=network.target time-sync.target
+StartLimitIntervalSec=0
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/basecamp
+ExecStart=/home/pi/basecamp/venv/bin/python3 server/csi_ingest.py
+ExecStopPost=-/home/pi/basecamp/venv/bin/python3 server/crash_notify.py %n
+Restart=always
+RestartSec=10
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=120
+WatchdogSec=60
+
+[Install]
+WantedBy=multi-user.target

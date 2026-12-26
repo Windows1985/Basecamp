@@ -11,8 +11,8 @@ import os
 import sys
 import time
 import tempfile
-import sqlite3
 from datetime import datetime, timedelta
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -21,7 +21,7 @@ import server.config as _cfg
 _cfg.MOCK_HARDWARE = True
 
 from server.db import init_db, get_connection, migrate_schema
-from server.sleepmode import SleepModeDaemon, SleepState, _RealClock
+from server.sleepmode import SleepModeDaemon, SleepState
 
 
 # ---------------------------------------------------------------------------
@@ -96,31 +96,24 @@ def _get_latest_session(db_path):
 
 
 def _make_daemon(db_path, clock, mock_auto_yes=False, mock_auto_exit=False):
-    return SleepModeDaemon(
+    daemon = SleepModeDaemon(
         db_path=db_path,
         mock_hardware=True,
         clock=clock,
         mock_auto_yes=mock_auto_yes,
         mock_auto_exit=mock_auto_exit,
     )
+    daemon._spawn_batch = lambda session_id: MagicMock(poll=lambda: None)   # never finishes
+    return daemon
 
 
 # ---------------------------------------------------------------------------
 # Test runner
 # ---------------------------------------------------------------------------
 
-_PASS = 0
-_FAIL = 0
-
-
 def _assert(cond, label, detail=""):
-    global _PASS, _FAIL
-    if cond:
-        print(f"  PASS  {label}")
-        _PASS += 1
-    else:
-        print(f"  FAIL  {label}" + (f" — {detail}" if detail else ""))
-        _FAIL += 1
+    print(f"  {'PASS' if cond else 'FAIL'}  {label}")
+    assert cond, f"{label} — {detail}" if detail else label
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +167,7 @@ def test_bedtime_prompt_yes():
     _assert(daemon.state == SleepState.BEDTIME_PROMPT, "In BEDTIME_PROMPT")
 
     # Simulate YES touch
-    daemon._screen.simulate_touch("YES")
+    daemon._screen.simulate_action("yes")
     daemon.tick()
 
     _assert(
@@ -302,7 +295,8 @@ def test_recover_old_session():
     )
     # Insert a radar event to serve as last_radar_ts
     conn.execute(
-        "INSERT INTO radar_events (timestamp, event_type, presence, still_distance, moving_distance) "
+        "INSERT INTO radar_events "
+        "(timestamp, event_type, presence, still_distance, moving_distance) "
         "VALUES ('2024-01-02T05:00:00', 'reading', 0, 0, 0)",
     )
     conn.commit()
@@ -482,15 +476,5 @@ def test_full_night_mock():
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    test_idle_to_bedtime_prompt()
-    test_bedtime_prompt_yes()
-    test_recording_to_morning()
-    test_recover_old_session()
-    test_bathroom_trip()
-    test_auto_start_fallback()
-    test_full_night_mock()
-
-    print(f"\n{'='*50}")
-    print(f"Results: {_PASS} passed, {_FAIL} failed")
-    if _FAIL:
-        sys.exit(1)
+    import pytest
+    sys.exit(pytest.main([__file__, "-v"]))

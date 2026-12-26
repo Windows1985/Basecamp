@@ -3,463 +3,242 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Basecamp — Morning Log</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@300;400&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <meta name="theme-color" content="#050810" />
+  <title>Basecamp log</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     :root {
-      --bg:      #050810;
-      --card:    #0d1117;
-      --border:  rgba(255,255,255,0.06);
-      --teal:    #00e5a0;
-      --amber:   #f5a623;
-      --red:     #ff4d6d;
-      --label:   rgba(255,255,255,0.4);
-      --body:    rgba(255,255,255,0.75);
-      --muted:   rgba(255,255,255,0.25);
+      color-scheme: dark;
+      --bg: #050810;
+      --card: #0d1117;
+      --line: rgba(255, 255, 255, 0.14);
+      --text: #edf0f3;
+      --text-2: #a3abb5;
+      --accent: #00e5a0;
+      --bad: #ff4d6d;
     }
 
     body {
       background: var(--bg);
-      color: rgba(255,255,255,0.85);
-      font-family: 'Inter', sans-serif;
-      min-height: 100dvh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 28px 20px 48px;
+      color: var(--text);
+      font: 15px/1.5 Inter, system-ui, sans-serif;
+      padding: 24px 20px 48px;
     }
 
-    .container {
-      width: 100%;
-      max-width: 400px;
-      display: flex;
-      flex-direction: column;
-      gap: 28px;
+    main { max-width: 420px; margin: 0 auto; display: grid; gap: 24px; }
+    header { display: flex; justify-content: space-between; align-items: baseline; }
+    h1 { font-size: 22px; font-weight: 600; }
+    a { color: var(--accent); }
+    [hidden] { display: none !important; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .switch { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .switch button {
+      flex: 1; padding: 12px; font: inherit; border: 0; background: none;
+      color: var(--text-2); cursor: pointer;
     }
+    .switch button[aria-pressed="true"] { background: var(--card); color: var(--text); font-weight: 600; }
 
-    /* ── Header ── */
-    .header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
+    form { display: grid; gap: 20px; }
+    .hint { color: var(--text-2); font-size: 14px; }
+    .field { display: grid; gap: 6px; }
+    .row { display: flex; justify-content: space-between; align-items: baseline; }
+    .row output { font-size: 18px; font-variant-numeric: tabular-nums; }
+    .ends { display: flex; justify-content: space-between; color: var(--text-2); font-size: 13px; }
+
+    input[type="range"] { width: 100%; height: 32px; accent-color: var(--accent); cursor: pointer; }
+    /* Nothing is chosen until the slider is touched, and only chosen values are sent */
+    .unset input[type="range"] { accent-color: #5a6472; }
+
+    input[type="time"], select, textarea {
+      width: 100%; padding: 12px; font: inherit; color: var(--text);
+      background: var(--card); border: 1px solid var(--line); border-radius: 8px;
     }
+    textarea { resize: vertical; }
 
-    .date-label {
-      font-family: 'DM Mono', monospace;
-      font-weight: 300;
-      font-size: 22px;
-      letter-spacing: 0.04em;
-      color: rgba(255,255,255,0.85);
-      line-height: 1;
+    .submit {
+      padding: 14px; font: inherit; font-weight: 600; color: #04120d;
+      background: var(--accent); border: 0; border-radius: 8px; cursor: pointer;
     }
-
-    .last-score-block {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 2px;
-    }
-
-    .last-score-value {
-      font-family: 'DM Mono', monospace;
-      font-weight: 300;
-      font-size: 32px;
-      line-height: 1;
-      color: var(--teal);
-    }
-
-    .last-score-label {
-      font-family: 'Inter', sans-serif;
-      font-size: 9px;
-      font-weight: 500;
-      letter-spacing: 0.12em;
-      color: var(--label);
-      text-transform: uppercase;
-    }
-
-    /* ── Sliders ── */
-    .sliders { display: flex; flex-direction: column; gap: 18px; }
-
-    .slider-row {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .slider-label {
-      font-family: 'Inter', sans-serif;
-      font-size: 11px;
-      font-weight: 500;
-      letter-spacing: 0.1em;
-      color: var(--label);
-      text-transform: uppercase;
-      min-width: 64px;
-      flex-shrink: 0;
-    }
-
-    .slider-wrap { flex: 1; }
-
-    input[type="range"] {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 100%;
-      height: 3px;
-      border-radius: 2px;
-      outline: none;
-      cursor: pointer;
-      background: linear-gradient(
-        to right,
-        var(--teal) 0%,
-        var(--teal) var(--fill, 44%),
-        rgba(255,255,255,0.10) var(--fill, 44%),
-        rgba(255,255,255,0.10) 100%
-      );
-    }
-
-    input[type="range"]::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      background: #fff;
-      cursor: pointer;
-      box-shadow: 0 0 0 2px rgba(0,229,160,0.35);
-      transition: box-shadow 150ms ease;
-    }
-
-    input[type="range"]::-webkit-slider-thumb:hover {
-      box-shadow: 0 0 0 5px rgba(0,229,160,0.20);
-    }
-
-    input[type="range"]::-moz-range-thumb {
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      background: #fff;
-      border: none;
-      box-shadow: 0 0 0 2px rgba(0,229,160,0.35);
-      cursor: pointer;
-    }
-
-    .slider-value {
-      font-family: 'DM Mono', monospace;
-      font-weight: 300;
-      font-size: 17px;
-      color: rgba(255,255,255,0.85);
-      min-width: 18px;
-      text-align: right;
-      flex-shrink: 0;
-    }
-
-    /* ── Notes ── */
-    .notes-section label {
-      display: block;
-      font-family: 'Inter', sans-serif;
-      font-size: 9px;
-      font-weight: 500;
-      letter-spacing: 0.12em;
-      color: var(--label);
-      text-transform: uppercase;
-      margin-bottom: 8px;
-    }
-
-    textarea {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      color: rgba(255,255,255,0.8);
-      font-family: 'Inter', sans-serif;
-      font-size: 14px;
-      line-height: 1.5;
-      padding: 10px 12px;
-      resize: none;
-      width: 100%;
-      transition: border-color 150ms ease;
-    }
-
-    textarea:focus { outline: none; border-color: rgba(0,229,160,0.35); }
-    textarea::placeholder { color: rgba(255,255,255,0.18); }
-
-    /* ── Submit ── */
-    .submit-section { display: flex; flex-direction: column; gap: 8px; }
-
-    button[type="submit"] {
-      background: var(--teal);
-      border: none;
-      border-radius: 8px;
-      color: #040a0e;
-      cursor: pointer;
-      font-family: 'Inter', sans-serif;
-      font-size: 15px;
-      font-weight: 600;
-      padding: 14px;
-      width: 100%;
-      transition: opacity 150ms ease;
-    }
-
-    button[type="submit"]:hover  { opacity: 0.88; }
-    button[type="submit"]:active { opacity: 0.72; }
-
-    #status {
-      font-family: 'Inter', sans-serif;
-      font-size: 13px;
-      text-align: center;
-      color: var(--teal);
-      min-height: 18px;
-    }
-
-    /* ── 7-day history strip ── */
-    .strip-section {}
-
-    .strip-header {
-      font-family: 'Inter', sans-serif;
-      font-size: 9px;
-      font-weight: 500;
-      letter-spacing: 0.12em;
-      color: var(--label);
-      text-transform: uppercase;
-      text-align: center;
-      margin-bottom: 10px;
-    }
-
-    .history-strip {
-      display: flex;
-      gap: 6px;
-      justify-content: center;
-    }
-
-    .history-day {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .history-square {
-      width: 38px;
-      height: 38px;
-      border-radius: 4px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-family: 'DM Mono', monospace;
-      font-weight: 400;
-      font-size: 11px;
-    }
-
-    .history-day-label {
-      font-family: 'Inter', sans-serif;
-      font-size: 8px;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      text-transform: uppercase;
-    }
+    .submit:disabled { opacity: 0.5; cursor: default; }
+    #status { min-height: 24px; text-align: center; }
+    #status.bad { color: var(--bad); }
   </style>
 </head>
 <body>
-  <div class="container">
+  <main>
+    <header>
+      <h1 id="title">Morning</h1>
+      <a href="/dashboard/">Dashboard</a>
+    </header>
 
-    <!-- Header: date + last night score -->
-    <div class="header">
-      <span class="date-label" id="date-label">— — —</span>
-      <div class="last-score-block">
-        <span class="last-score-value" id="score-value">—</span>
-        <span class="last-score-label">Last night</span>
-      </div>
+    <div class="switch" role="group" aria-label="Which log">
+      <button type="button" data-mode="morning">Morning</button>
+      <button type="button" data-mode="evening">Evening</button>
     </div>
 
-    <!-- Log form -->
-    <form id="log-form">
-      <div class="sliders">
-        <div class="slider-row">
-          <span class="slider-label">Recovery</span>
-          <div class="slider-wrap">
-            <input type="range" id="recovery" name="recovery" min="1" max="10" value="5" />
-          </div>
-          <span class="slider-value" id="v-recovery">5</span>
-        </div>
-
-        <div class="slider-row">
-          <span class="slider-label">Energy</span>
-          <div class="slider-wrap">
-            <input type="range" id="energy" name="energy" min="1" max="10" value="5" />
-          </div>
-          <span class="slider-value" id="v-energy">5</span>
-        </div>
-
-        <div class="slider-row">
-          <span class="slider-label">Clarity</span>
-          <div class="slider-wrap">
-            <input type="range" id="clarity" name="clarity" min="1" max="10" value="5" />
-          </div>
-          <span class="slider-value" id="v-clarity">5</span>
-        </div>
-
-        <div class="slider-row">
-          <span class="slider-label">Mood</span>
-          <div class="slider-wrap">
-            <input type="range" id="mood" name="mood" min="1" max="10" value="5" />
-          </div>
-          <span class="slider-value" id="v-mood">5</span>
-        </div>
-      </div>
-
-      <div class="notes-section" style="margin-top: 22px;">
-        <label>Notes</label>
-        <textarea id="notes" name="notes" rows="2" placeholder="Anything to note about last night…"></textarea>
-      </div>
-
-      <div class="submit-section" style="margin-top: 20px;">
-        <button type="submit">Log morning</button>
-        <p id="status"></p>
-      </div>
+    <form id="morning">
+      <p class="hint" id="score"></p>
+      <div class="field" data-slider="recovery" data-low="drained" data-high="recovered">Recovery</div>
+      <div class="field" data-slider="energy" data-low="flat" data-high="full of it">Energy</div>
+      <div class="field" data-slider="clarity" data-low="foggy" data-high="sharp">Clarity</div>
+      <div class="field" data-slider="mood" data-low="low" data-high="great">Mood</div>
+      <label class="field">Notes
+        <textarea name="notes" rows="2" maxlength="2000"></textarea>
+      </label>
+      <button class="submit">Save morning</button>
     </form>
 
-    <!-- 7-day history strip -->
-    <div class="strip-section">
-      <p class="strip-header">Last 7 nights</p>
-      <div class="history-strip" id="history-strip"></div>
-    </div>
+    <form id="evening" hidden>
+      <div class="field" data-slider="stress" data-low="calm" data-high="very stressed">Stress today</div>
+      <label class="field">Last caffeine
+        <input type="time" name="caffeine_last_dose" />
+        <span class="hint">Leave empty if you had none</span>
+      </label>
+      <label class="field">Exercise
+        <select name="exercise">
+          <option value="">Not logged</option>
+          <option value="0">No</option>
+          <option value="1">Yes</option>
+        </select>
+      </label>
+      <div class="field" id="intensity" data-slider="exercise_intensity" data-low="easy"
+        data-high="all out" hidden>How hard</div>
+      <label class="field">Screens off at
+        <input type="time" name="screen_off_time" />
+      </label>
+      <label class="field">Notes
+        <textarea name="notes" rows="2" maxlength="2000"></textarea>
+      </label>
+      <button class="submit">Save evening</button>
+    </form>
 
-  </div>
+    <p id="status" role="status"></p>
+  </main>
 
   <script>
-    const SLIDERS = ["recovery", "energy", "clarity", "mood"];
-    const DAY_NAMES   = ["SUN","MON","TUE","WED","THU","FRI","SAT"];
-    const MONTH_NAMES = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+    const forms = { morning: document.getElementById("morning"), evening: document.getElementById("evening") };
+    const status = document.getElementById("status");
+    const intensity = document.getElementById("intensity");
 
-    // ── Date header ──────────────────────────────────────────────────────────
-    const now = new Date();
-    document.getElementById("date-label").textContent =
-      `${DAY_NAMES[now.getDay()]} ${String(now.getDate()).padStart(2,"0")} ${MONTH_NAMES[now.getMonth()]}`;
-
-    // ── Slider fill helper ───────────────────────────────────────────────────
-    function setFill(el) {
-      const pct = ((el.value - el.min) / (el.max - el.min)) * 100;
-      el.style.setProperty("--fill", pct + "%");
+    // Build the sliders
+    for (const field of document.querySelectorAll("[data-slider]")) {
+      const { slider: name, low, high } = field.dataset;
+      const label = field.textContent;
+      field.innerHTML = `
+        <div class="row"><label for="${name}">${label}</label><output for="${name}">–</output></div>
+        <input type="range" id="${name}" name="${name}" min="1" max="10" value="5" />
+        <div class="ends"><span>${low}</span><span>${high}</span></div>`;
+      field.classList.add("unset");
+      const input = field.querySelector("input");
+      // "click" too, so that leaving it on 5 can be chosen as well
+      for (const event of ["input", "click"]) {
+        input.addEventListener(event, () => setSlider(name, input.value));
+      }
     }
 
-    // ── Load persisted values ────────────────────────────────────────────────
-    SLIDERS.forEach(id => {
-      const el  = document.getElementById(id);
-      const val = localStorage.getItem("bc_" + id);
-      if (val !== null) {
-        el.value = val;
-        document.getElementById("v-" + id).textContent = val;
+    function setSlider(name, value) {
+      const field = document.querySelector(`[data-slider="${name}"]`);
+      field.classList.toggle("unset", value == null);
+      field.querySelector("input").value = value ?? 5;
+      field.querySelector("output").textContent = value ?? "–";
+    }
+
+    function isoDate(date) {
+      const two = n => String(n).padStart(2, "0");
+      return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+    }
+
+    // Before noon the evening form is about yesterday, also just after midnight
+    const eveningDate = () => isoDate(new Date(Date.now() - 12 * 3600 * 1000));
+
+    function readForm(form) {
+      const data = {};
+      for (const element of form.elements) {
+        if (!element.name || element.closest("[hidden]")) continue;
+        const slider = element.closest("[data-slider]");
+        if (slider && slider.classList.contains("unset")) continue;
+        data[element.name] = element.value === "" ? null : element.value;
       }
-      setFill(el);
-      el.addEventListener("input", () => {
-        document.getElementById("v-" + id).textContent = el.value;
-        setFill(el);
-      });
-    });
+      return data;
+    }
 
-    // ── Fetch last night's recovery score ────────────────────────────────────
-    fetch("/latest")
-      .then(r => r.json())
-      .then(d => {
-        if (d && d.total_score != null) {
-          const el = document.getElementById("score-value");
-          const s  = Math.round(d.total_score);
-          el.textContent  = s;
-          el.style.color  = s >= 75 ? "#00e5a0" : s >= 50 ? "#f5a623" : "#ff4d6d";
-        }
-      })
-      .catch(() => {});
+    function show(message, bad = false) {
+      status.textContent = message;
+      status.classList.toggle("bad", bad);
+    }
 
-    // ── 7-day history strip ──────────────────────────────────────────────────
-    fetch("/scores")
-      .then(r => r.json())
-      .then(data => {
-        if (!Array.isArray(data)) return;
-        const strip = document.getElementById("history-strip");
+    function setMode(mode) {
+      for (const [name, form] of Object.entries(forms)) form.hidden = name !== mode;
+      for (const button of document.querySelectorAll("[data-mode]")) {
+        button.setAttribute("aria-pressed", button.dataset.mode === mode);
+      }
+      document.getElementById("title").textContent = mode === "morning" ? "Morning" : "Evening";
+      show("");
+    }
 
-        // Last 7 calendar days (oldest first, today last)
-        for (let offset = -6; offset <= 0; offset++) {
-          const d = new Date();
-          d.setDate(d.getDate() + offset);
-          const dateStr  = d.toISOString().slice(0, 10);
-          const dayLabel = DAY_NAMES[d.getDay()];
-
-          // Match a session whose bed_entry falls on this calendar day
-          const match = data.find(row => row.bed_entry && row.bed_entry.slice(0, 10) === dateStr);
-
-          const dayEl    = document.createElement("div");
-          dayEl.className = "history-day";
-
-          const square = document.createElement("div");
-          square.className = "history-square";
-
-          if (match && match.total_score != null) {
-            const s = Math.round(match.total_score);
-            if (s >= 75) {
-              square.style.background = "rgba(0,229,160,0.14)";
-              square.style.color      = "#00e5a0";
-            } else if (s >= 50) {
-              square.style.background = "rgba(245,166,35,0.14)";
-              square.style.color      = "#f5a623";
-            } else {
-              square.style.background = "rgba(255,77,109,0.14)";
-              square.style.color      = "#ff4d6d";
-            }
-            square.textContent = s;
-          } else {
-            square.style.background = "rgba(255,255,255,0.04)";
-            square.style.color      = "rgba(255,255,255,0.25)";
-            square.textContent      = "—";
-          }
-
-          const label = document.createElement("span");
-          label.className   = "history-day-label";
-          label.textContent = dayLabel;
-
-          dayEl.appendChild(square);
-          dayEl.appendChild(label);
-          strip.appendChild(dayEl);
-        }
-      })
-      .catch(() => {});
-
-    // ── Form submit ──────────────────────────────────────────────────────────
-    document.getElementById("log-form").addEventListener("submit", async e => {
-      e.preventDefault();
-      const status = document.getElementById("status");
-      status.textContent = "";
-
-      const payload = Object.fromEntries(
-        SLIDERS.map(id => [id, document.getElementById(id).value])
-      );
-      payload.notes = document.getElementById("notes").value;
-
+    async function send(url, form, extra = {}) {
+      const button = form.querySelector(".submit");
+      button.disabled = true;
+      show("");
       try {
-        const res  = await fetch("/log", {
+        const response = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...readForm(form), ...extra }),
         });
-        const data = await res.json();
-
-        if (data.status === "ok") {
-          // Persist to localStorage
-          SLIDERS.forEach(id =>
-            localStorage.setItem("bc_" + id, document.getElementById(id).value)
-          );
-          status.style.color = "#00e5a0";
-          status.innerHTML   = "✓ &nbsp;logged";
-          document.getElementById("notes").value = "";
-        } else {
-          status.style.color = "#ff4d6d";
-          status.textContent = "Error: " + (data.message || "unknown");
-        }
-      } catch {
-        status.style.color = "#ff4d6d";
-        status.textContent = "Network error — check connection";
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+        show("Saved. Save again to correct it.");
+      } catch (error) {
+        show(`Not saved: ${error.message}`, true);
+      } finally {
+        button.disabled = false;
       }
+    }
+
+    forms.morning.addEventListener("submit", event => {
+      event.preventDefault();
+      const ratings = [...forms.morning.querySelectorAll("[data-slider]")];
+      if (ratings.every(f => f.classList.contains("unset"))) {
+        show("Move at least one slider first.", true);
+        return;
+      }
+      send("/log", forms.morning);
     });
+    forms.evening.addEventListener("submit", event => {
+      event.preventDefault();
+      send("/log/evening", forms.evening, { date: eveningDate() });
+    });
+    forms.evening.elements.exercise.addEventListener("change", event => {
+      intensity.hidden = event.target.value !== "1";
+    });
+    for (const button of document.querySelectorAll("[data-mode]")) {
+      button.addEventListener("click", () => setMode(button.dataset.mode));
+    }
+
+    // Show what was already logged this evening, so saving again does not blank it
+    fetch(`/log/evening/${eveningDate()}`).then(r => (r.ok ? r.json() : null)).then(entry => {
+      if (!entry) return;
+      for (const name of ["caffeine_last_dose", "screen_off_time", "notes", "exercise"]) {
+        forms.evening.elements[name].value = entry[name] ?? "";
+      }
+      intensity.hidden = entry.exercise !== 1;
+      setSlider("stress", entry.stress);
+      setSlider("exercise_intensity", entry.exercise_intensity);
+    }).catch(() => {});
+
+    fetch("/scores").then(r => r.json()).then(nights => {
+      const last = nights[nights.length - 1];
+      // Showing the score first would steer the rating it is later compared with
+      if (last && Date.now() - Date.parse(last.bed_exit) < 24 * 3600 * 1000) {
+        document.getElementById("score").textContent =
+          "Rate how you feel before you look at last night's score.";
+      }
+    }).catch(() => {});
+
+    setMode(new Date().getHours() >= 15 || new Date().getHours() < 3 ? "evening" : "morning");
   </script>
 </body>
 </html>

@@ -8,6 +8,8 @@ venv/
 # Generated data
 data/*.db
 data/*.pkl
+data/mesa/
+data/*.png
 data/audio/*.opus
 data/audio/*.npz
 data/audio/*.npy
@@ -22,3 +24,15 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local settings (ntfy topic, WiFi password, hardware mode)
+basecamp.env
+
+# SQLite side files and backups
+data/*.db-wal
+data/*.db-shm
+data/backups/
+
+# Tooling
+.pytest_cache/
+.ruff_cache/

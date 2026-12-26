@@ -5,25 +5,25 @@ Reads the 20 Hz cross-subcarrier variance signal written by server/csi_ingest.py
 from the csi_variance table, then for every 30-second window extracts:
   - breathing_rate  (BPM) via bandpass FFT
   - breathing_regularity (0-1, peak / total band power)
-  - movement_power  (RMS of high-passed variance signal)
+  - movement_power  (RMS of high-passed variance signal, relative to the node's
+    own baseline -- see _relative_movement)
 
 Results are written to csi_readings (one row per window, node_id "node_X" for
 individual nodes and "fused" for the quality-weighted multi-node result).
 
-This module replaces the placeholder CSI logic that was previously hardwired
-into pipeline/features.py.  features.py calls extract_csi_features() at the
-start of extract_features(), which populates csi_readings before features.py
-reads from it.
+features.py calls extract_csi_features() at the start of extract_features().
+Everything downstream reads the result through load_csi_windows().
 """
 import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from collections import defaultdict
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection
+from server.db import connect
+from server.timeutil import from_unix, parse_ts, to_unix
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +37,12 @@ WINDOW_SECONDS = 30
 WINDOW_SAMPLES = int(WINDOW_SECONDS * FS)  # 600
 NFFT = 8192            # zero-padded FFT length — gives 0.0024 Hz resolution
 
-# Minimum quality threshold for including a node in the weighted average
-MIN_NODE_QUALITY = 0.05
+# A window needs this share of its samples, with no hole longer than MAX_GAP_SECONDS
+MIN_WINDOW_COVERAGE = 0.8
+MAX_GAP_SECONDS = 3.0
 
+# Nodes this far from the best node's breathing rate locked onto something else
+FUSION_AGREEMENT_BPM = 2.0
 
 LOW_CONFIDENCE_THRESHOLD = 0.5   # quality < this → low confidence
 
@@ -179,219 +182,184 @@ def extract_window_features(variance_window, fs=FS):
     }
 
 
-def _process_node_variance(timestamps, variance, session_id, window_sec=WINDOW_SECONDS, fs=FS):
+def _resample_window(t, v, start, window_sec=WINDOW_SECONDS, fs=FS):
     """
-    Slice a node's variance signal into non-overlapping windows and extract features.
+    Put one window's samples on an even grid, or return None if too many are missing.
 
-    Returns a list of dicts, one per window:
-        { "window_start", "breathing_rate_bpm", "breathing_regularity",
-          "movement_power", "quality" }
+    UDP packets get lost, so counting off 600 samples would let every later window
+    drift away from the clock, and from the other node.
     """
-    if len(variance) == 0:
-        return []
+    n = int(window_sec * fs)
+    if len(t) < MIN_WINDOW_COVERAGE * n:
+        return None
+    edges = np.concatenate(([start], t, [start + window_sec]))
+    if np.max(np.diff(edges)) > MAX_GAP_SECONDS:
+        return None
+    return np.interp(start + np.arange(n) / fs, t, v)
 
-    samples_per_window = int(window_sec * fs)
-    n_windows = len(variance) // samples_per_window
-    results = []
 
-    for w in range(n_windows):
-        chunk = variance[w * samples_per_window : (w + 1) * samples_per_window]
-        feats = extract_window_features(chunk, fs=fs)
-        if feats is None:
-            continue
-        sq = compute_signal_quality(chunk, fs=fs)
-        results.append({
-            "window_start": timestamps[w * samples_per_window],
-            "breathing_rate_bpm": feats["breathing_rate_bpm"],
-            "breathing_regularity": feats["breathing_regularity"],
-            "movement_power": feats["movement_power"],
-            "quality": feats["breathing_regularity"],
-            "signal_quality": sq,
-        })
+def _relative_movement(powers, baseline):
+    """
+    Turn raw high-pass power into a unitless movement score.
 
-    return results
+    Raw power grows with the square of the received amplitude, so its scale depends
+    on the board, the distance and the gain. On real ESP32 amplitudes a motionless
+    room reads about 5, far above the 0.30 "awake" threshold. Dividing by the node's
+    median variance removes the scale; subtracting the night's quiet level removes
+    the noise floor. Still sleep then sits near 0 on any hardware.
+    """
+    relative = np.asarray(powers, dtype=float) / max(baseline, 1e-12)
+    return np.maximum(0.0, relative - np.percentile(relative, 10))
+
+
+def _process_node(t, v, t0):
+    """
+    Features for one node, keyed by window index since t0 (Unix seconds).
+
+    Windows are anchored to bed entry for every node, so index i means the same
+    30 seconds everywhere.
+    """
+    windows = {}
+    index = np.floor((t - t0) / WINDOW_SECONDS).astype(int)
+    for w in np.unique(index):
+        inside = index == w
+        chunk = _resample_window(t[inside], v[inside], t0 + w * WINDOW_SECONDS)
+        features = extract_window_features(chunk) if chunk is not None else None
+        if features:
+            features["signal_quality"] = compute_signal_quality(chunk)
+            windows[int(w)] = features
+    if windows:
+        movement = _relative_movement(
+            [f["movement_power"] for f in windows.values()], float(np.median(v)))
+        for features, value in zip(windows.values(), movement):
+            features["movement_power"] = float(value)
+    return windows
 
 
 def _fuse_nodes(node_windows):
     """
-    Quality-weighted average of per-node window results.
+    Combine nodes into one result per window.
 
-    node_windows : dict { node_id -> list_of_window_dicts }
+    node_windows : { node_id -> { window_index -> features } }
 
-    Returns a list of fused window dicts aligned to the shortest node's
-    windows.  Nodes with quality below MIN_NODE_QUALITY are excluded from
-    the average for that window.
+    The breathing rate is the quality-weighted mean of the best node and any node
+    that agrees with it. Averaging a good 14 BPM with a node stuck on 28 would give
+    21, which nobody measured.
     """
-    if not node_windows:
-        return []
+    fused = {}
+    for w in sorted(set().union(*node_windows.values())):
+        nodes = [windows[w] for windows in node_windows.values() if w in windows]
+        best = max(nodes, key=lambda f: f["signal_quality"])
+        agreeing = [f for f in nodes if abs(
+            f["breathing_rate_bpm"] - best["breathing_rate_bpm"]) <= FUSION_AGREEMENT_BPM]
+        weights = [f["signal_quality"] + 1e-6 for f in agreeing]
 
-    node_ids = list(node_windows.keys())
-    # Align by minimum number of windows across nodes
-    n_windows = min(len(node_windows[nid]) for nid in node_ids)
-    if n_windows == 0:
-        return []
+        def average(key, nodes=agreeing, weights=weights):
+            return float(np.average([f[key] for f in nodes], weights=weights))
 
-    fused = []
-    for w in range(n_windows):
-        window_start = node_windows[node_ids[0]][w]["window_start"]
-        bpms, weights, move_powers = [], [], []
-
-        for nid in node_ids:
-            win = node_windows[nid][w]
-            q = float(win["quality"])
-            if q >= MIN_NODE_QUALITY:
-                bpms.append(win["breathing_rate_bpm"])
-                weights.append(q)
-                move_powers.append(win["movement_power"])
-
-        # Collect signal_quality values for quality-weighted average
-        sq_vals = [
-            node_windows[nid][w].get("signal_quality") or 0.0
-            for nid in node_ids
-        ]
-
-        if not bpms:
-            # All nodes below threshold — use simple average
-            bpms = [node_windows[nid][w]["breathing_rate_bpm"] for nid in node_ids]
-            weights = [1.0] * len(bpms)
-            move_powers = [node_windows[nid][w]["movement_power"] for nid in node_ids]
-
-        total_w = sum(weights)
-        fused_bpm = sum(b * wt for b, wt in zip(bpms, weights)) / total_w
-        fused_move = sum(m * wt for m, wt in zip(move_powers, weights)) / total_w
-        fused_quality = total_w / len(node_ids)
-        fused_sq = float(np.mean(sq_vals)) if sq_vals else None
-
-        fused.append({
-            "window_start": window_start,
-            "breathing_rate_bpm": fused_bpm,
-            "breathing_regularity": fused_quality,
-            "movement_power": fused_move,
-            "signal_quality": fused_sq,
-        })
-
+        fused[w] = {
+            "breathing_rate_bpm": average("breathing_rate_bpm"),
+            "breathing_regularity": average("breathing_regularity"),
+            "movement_power": float(np.mean([f["movement_power"] for f in nodes])),
+            "signal_quality": best["signal_quality"],
+        }
     return fused
 
 
 # ── Public API ─────────────────────────────────────────────────────────────────
+
+def load_csi_windows(conn, bed_entry, bed_exit):
+    """
+    One row per 30 s window: timestamp, br, mp, sq (signal quality, may be NULL).
+
+    Uses the fused rows when there are any. Averaging the fused rows together with
+    the per-node rows they came from counts every node twice.
+    """
+    params = (bed_entry, bed_exit)
+    has_fused = conn.execute(
+        "SELECT 1 FROM csi_readings WHERE timestamp >= ? AND timestamp <= ? "
+        "AND node_id = 'fused' LIMIT 1", params,
+    ).fetchone()
+    return conn.execute(
+        f"""
+        SELECT timestamp, AVG(breathing_rate) AS br, AVG(movement_power) AS mp,
+               AVG(signal_quality) AS sq
+        FROM csi_readings
+        WHERE timestamp >= ? AND timestamp <= ? {"AND node_id = 'fused'" if has_fused else ""}
+        GROUP BY timestamp
+        ORDER BY timestamp
+        """, params,
+    ).fetchall()
+
 
 def extract_csi_features(session_id, db_path):
     """
     Read the stored 20 Hz variance signal for a session, extract per-window
     breathing and movement features, and write them to csi_readings.
 
-    If the csi_variance table contains no data for the session's time window,
-    this function returns an empty list without touching csi_readings, so
-    existing simulated data in csi_readings is preserved.
+    If csi_variance holds nothing for the session (simulated nights, or raw data
+    already pruned) csi_readings is left as it is.
 
     Returns:
         list of fused window dicts (empty if no variance data).
     """
-    conn = get_connection(db_path)
-    try:
+    with connect(db_path) as conn:
         session = conn.execute(
-            "SELECT bed_entry, bed_exit FROM sleep_sessions WHERE id = ?",
-            (session_id,),
+            "SELECT bed_entry, bed_exit FROM sleep_sessions WHERE id = ?", (session_id,),
         ).fetchone()
         if session is None:
             raise ValueError(f"Session {session_id} not found")
-
-        bed_entry = session["bed_entry"]
-        bed_exit = session["bed_exit"]
-
+        entry, exit_ = parse_ts(session["bed_entry"]), parse_ts(session["bed_exit"])
+        if exit_ is None:
+            raise ValueError(f"Session {session_id} is still being recorded")
+        bounds = (entry.isoformat(), exit_.isoformat())
         rows = conn.execute(
-            """
-            SELECT timestamp, node_id, variance_value
-            FROM csi_variance
-            WHERE timestamp >= ? AND timestamp <= ?
-            ORDER BY node_id, timestamp
-            """,
-            (bed_entry, bed_exit),
+            "SELECT timestamp, node_id, variance_value FROM csi_variance "
+            "WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp", bounds,
         ).fetchall()
-    finally:
-        conn.close()
 
     if not rows:
-        logger.debug("No csi_variance data for session %s — keeping existing csi_readings", session_id)
+        logger.debug("No csi_variance data for session %s", session_id)
         return []
 
-    # Group by node
-    from collections import defaultdict
-    node_data = defaultdict(list)
+    samples = defaultdict(lambda: ([], []))
     for row in rows:
-        node_data[str(row["node_id"])].append(
-            (str(row["timestamp"]), float(row["variance_value"]))
-        )
+        t, v = samples[str(row["node_id"])]
+        t.append(to_unix(row["timestamp"]))
+        v.append(row["variance_value"])
 
-    # Process each node
-    node_windows = {}
-    for node_id, data in node_data.items():
-        timestamps = [d[0] for d in data]
-        variance = np.array([d[1] for d in data])
-        windows = _process_node_variance(timestamps, variance, session_id)
-        if windows:
-            node_windows[node_id] = windows
-
+    t0 = to_unix(entry)
+    node_windows = {
+        node: _process_node(np.array(t), np.array(v, dtype=float), t0)
+        for node, (t, v) in samples.items()
+    }
+    node_windows = {node: windows for node, windows in node_windows.items() if windows}
     if not node_windows:
+        logger.warning("Session %s: no CSI window was complete enough to use", session_id)
         return []
+    fused = _fuse_nodes(node_windows)
 
-    # Multi-node fusion
-    fused_windows = _fuse_nodes(node_windows)
+    def window_time(w):
+        return from_unix(t0 + w * WINDOW_SECONDS).isoformat()
 
-    # Write to csi_readings — delete old rows for this session's window first
-    conn = get_connection(db_path)
-    try:
+    with connect(db_path) as conn:
         conn.execute(
-            "DELETE FROM csi_readings WHERE timestamp >= ? AND timestamp <= ?",
-            (bed_entry, bed_exit),
+            "DELETE FROM csi_readings WHERE timestamp >= ? AND timestamp <= ?", bounds)
+        conn.executemany(
+            "INSERT INTO csi_readings "
+            "(timestamp, breathing_rate, movement_power, node_id, signal_quality) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (window_time(w), f["breathing_rate_bpm"], f["movement_power"], node,
+                 f["signal_quality"])
+                for node, windows in {**node_windows, "fused": fused}.items()
+                for w, f in windows.items()
+            ],
         )
-        now = datetime.utcnow().isoformat()
 
-        # Per-node rows
-        for node_id, windows in node_windows.items():
-            for win in windows:
-                conn.execute(
-                    """
-                    INSERT INTO csi_readings
-                      (timestamp, breathing_rate, movement_power, node_id, signal_quality)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        win["window_start"],
-                        win["breathing_rate_bpm"],
-                        win["movement_power"],
-                        node_id,
-                        win.get("signal_quality"),
-                    ),
-                )
-
-        # Fused rows (node_id = "fused")
-        for win in fused_windows:
-            conn.execute(
-                """
-                INSERT INTO csi_readings
-                  (timestamp, breathing_rate, movement_power, node_id, signal_quality)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    win["window_start"],
-                    win["breathing_rate_bpm"],
-                    win["movement_power"],
-                    "fused",
-                    win.get("signal_quality"),
-                ),
-            )
-
-        conn.commit()
-    finally:
-        conn.close()
-
-    logger.info(
-        "CSI features written: %d fused windows from %d node(s)",
-        len(fused_windows),
-        len(node_windows),
-    )
-    return fused_windows
+    logger.info("CSI features written: %d fused windows from %d node(s)",
+                len(fused), len(node_windows))
+    return [{"window_start": window_time(w), **f} for w, f in fused.items()]
 
 
 def summarise_csi_features(fused_windows):

@@ -26,21 +26,9 @@ from server.screen import BasecampScreen
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-_PASS = 0
-_FAIL = 0
-
-
 def _assert(cond, label, detail=""):
-    global _PASS, _FAIL
-    if cond:
-        print(f"  PASS  {label}")
-        _PASS += 1
-    else:
-        msg = f"  FAIL  {label}"
-        if detail:
-            msg += f" — {detail}"
-        print(msg)
-        _FAIL += 1
+    print(f"  {'PASS' if cond else 'FAIL'}  {label}")
+    assert cond, f"{label} — {detail}" if detail else label
 
 
 def _make_db():
@@ -295,17 +283,5 @@ def test_cleanup():
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    test_init()
-    test_idle()
-    test_bedtime_yes()
-    test_bedtime_timeout()
-    test_morning_loading()
-    test_morning_score()
-    test_bedtime_not_yet()
-    test_backlight()
-    test_cleanup()
-
-    print(f"\n{'='*50}")
-    print(f"Results: {_PASS} passed, {_FAIL} failed")
-    if _FAIL:
-        sys.exit(1)
+    import pytest
+    sys.exit(pytest.main([__file__, "-v"]))

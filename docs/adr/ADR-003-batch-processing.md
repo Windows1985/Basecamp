@@ -15,4 +15,4 @@ Batch processing. Three lightweight daemons log raw data overnight. All ML infer
 I am asleep during data collection and cannot act on real-time output. Running ML inference overnight burns CPU continuously, generates heat which biases environmental sensors, and creates failure modes where a crashed process loses data mid-night. Batch processing is independently restartable, easier to debug, and produces results at the only moment they are useful which is after waking up.
 
 ## Consequences
-No live feedback during the night. The only real-time output is bed presence detection via radar, which is a simple threshold operation rather than ML inference. Recovery score arrives approximately 5 to 8 minutes after waking.
+No live feedback during the night. The only real-time output is bed presence detection via radar, which is a simple threshold operation rather than ML inference. The score arrives after bed exit is confirmed (15 minutes of an empty bed, or a tap on the screen) plus the time the batch takes, which has not been measured on the Pi.

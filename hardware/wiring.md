@@ -4,7 +4,7 @@ All connections are on the Raspberry Pi 4. The prototype uses an 830-point bread
 
 ## I2C bus (GPIO 2 and GPIO 3)
 
-Four environmental sensors share a single I2C bus. No additional wiring complexity beyond connecting each sensor to the same two data pins.
+Four environmental sensors and the clock module share a single I2C bus. No additional wiring complexity beyond connecting each sensor to the same two data pins.
 
 | Sensor | VCC | GND | SDA | SCL |
 |--------|-----|-----|-----|-----|
@@ -12,14 +12,16 @@ Four environmental sensors share a single I2C bus. No additional wiring complexi
 | BH1750 | 3.3V | GND | GPIO 2 | GPIO 3 |
 | SCD40 | 3.3V | GND | GPIO 2 | GPIO 3 |
 | SGP40 | 3.3V | GND | GPIO 2 | GPIO 3 |
+| DS3231 RTC | 3.3V | GND | GPIO 2 | GPIO 3 |
 
-All four sensors can share the same physical SDA and SCL lines because I2C is an addressable bus. Each sensor has a unique I2C address so there are no conflicts.
+All of them can share the same physical SDA and SCL lines because I2C is an addressable bus. Each sensor has a unique I2C address so there are no conflicts.
 
 I2C addresses for reference:
 - SHT40: 0x44
 - BH1750: 0x23 (or 0x5C if ADDR pin is high)
 - SCD40: 0x62
 - SGP40: 0x59
+- DS3231: 0x68 (shows as `UU` in i2cdetect once the kernel driver uses it)
 
 ## I2S (INMP441 microphone)
 
@@ -32,7 +34,7 @@ I2C addresses for reference:
 | SD | GPIO 20 | Serial data out |
 | L/R | GND | Sets microphone to left channel |
 
-Enable I2S in /boot/config.txt and install an appropriate ALSA/device-tree overlay for the INMP441; set dtparam=i2s=on.
+`pi_setup.sh` enables `dtoverlay=googlevoicehat-soundcard`, an overlay that ships with Raspberry Pi OS and exposes a generic I2S microphone as a sound card. It also claims GPIO 16 and 21, so leave both unconnected.
 
 ## UART (HLK-LD2410C radar)
 
@@ -45,7 +47,7 @@ Enable I2S in /boot/config.txt and install an appropriate ALSA/device-tree overl
 
 The LD2410C outputs presence detection, moving and still target states, distance per gate, and energy levels over UART. It does not output a respiration waveform. Its role in this project is bed presence detection, bed entry and exit timestamps, and gross micro-motion detection. Breathing rate is derived from CSI and audio only.
 
-The default baud rate is 256000, which is non-standard and requires the Pi's full hardware UART rather than the mini-UART. The Pi 4 maps the full hardware UART to Bluetooth by default, so you have two options. The simpler option is to disable Bluetooth entirely by adding dtoverlay=disable-bt to /boot/config.txt. The alternative is to remap the hardware UART away from Bluetooth using dtoverlay=miniuart-bt, which keeps Bluetooth functional but on the less reliable mini-UART.
+The default baud rate is 256000, which is non-standard and requires the Pi's full hardware UART rather than the mini-UART. The Pi 4 maps the full hardware UART to Bluetooth by default, so you have two options. The simpler option is to disable Bluetooth entirely by adding dtoverlay=disable-bt to config.txt, which is what `pi_setup.sh` does. The alternative is to remap the hardware UART away from Bluetooth using dtoverlay=miniuart-bt, which keeps Bluetooth functional but on the less reliable mini-UART.
 
 In addition to the baud rate setup, disable the Pi serial console so the UART is free for the radar: run sudo raspi-config, go to Interface Options, Serial Port, disable login shell over serial, enable the serial port hardware. The radar will then be available at /dev/ttyAMA0.
 
@@ -60,7 +62,7 @@ In addition to the baud rate setup, disable the Pi serial console so the UART is
 | DC | GPIO 24 | Data/command select |
 | MOSI | GPIO 10 (MOSI) | |
 | SCK | GPIO 11 (SCLK) | |
-| LED | 3.3V | Backlight, always on |
+| LED | GPIO 22 | Backlight; switched off at night. Use a transistor if the module draws more than 16 mA here |
 | MISO | GPIO 9 (MISO) | Touch input only |
 | T_CS | GPIO 7 (CE1) | Touch chip select |
 | T_CLK | GPIO 11 (SCLK) | Shared with display |
@@ -68,29 +70,37 @@ In addition to the baud rate setup, disable the Pi serial console so the UART is
 | T_DO | GPIO 9 (MISO) | Shared with display |
 | T_IRQ | GPIO 17 | Touch interrupt (optional) |
 
-Enable SPI in /boot/config.txt by adding: dtparam=spi=on
+Enable SPI in config.txt by adding: dtparam=spi=on (`pi_setup.sh` does this)
 
 The display and touch controller share the MOSI, MISO, and SCLK lines, using CE0 and CE1 as separate chip selects. If adding another SPI device in future, a third chip select pin will be needed and careful chip select management is required to avoid bus conflicts.
 
 ## ESP32-S3 nodes
 
-The ESP32 nodes do not connect to the Pi via GPIO. They connect over WiFi on the dedicated RuView-24 2.4GHz SSID and stream raw CSI data to the Pi via UDP. Each node is powered independently via USB-C.
+The ESP32 nodes do not connect to the Pi via GPIO. They join the Pi's own hotspot (Basecamp-Node) and stream CSI data to it via UDP. Both are powered from the Pi's rear USB-A ports.
 
-Node 1 (bedroom left): bedside table, powered from left wall socket
-Node 2 (bedroom right): ledge at mattress height, powered via 3-5m USB-C cable routed along skirting board from left wall sockets
+Node 1 (left): inside the enclosure on the bedside table, 25cm cable
+Node 2 (right): ledge at mattress height, 5m 20AWG cable
 
-### Router settings for CSI reliability
+See `docs/networking.md` for the network and `firmware/ESP32_SETUP.md` for flashing.
 
-On the ASUS router, apply these settings to the RuView-24 2.4GHz SSID:
-- Disable airtime fairness (AirTime Fairness / ATF)
-- Disable Smart Connect (band steering)
-- Disable band steering
+## Recovery glow LED
+
+A common-cathode RGB LED shows the colour of the morning score.
+
+| LED pin | Pi GPIO | Header pin |
+|---------|---------|------------|
+| Red | GPIO 6 | 31 |
+| Green | GPIO 12 | 32 |
+| Blue | GPIO 13 | 33 |
+| Cathode | GND | 34 |
+
+Put a resistor in each colour line (220 to 330 ohm). Earlier versions used GPIO 16, 20 and 21, which clash with the microphone.
 
 ## Power
 
 All sensors run on 3.3V from the Pi's 3.3V pin except the LD2410C radar which requires 5V. The Pi's 3.3V rail can comfortably supply all four I2C sensors and the INMP441 simultaneously. Total current draw from the 3.3V rail is well within the Pi 4's 500mA limit.
 
-The Pi is powered from the official 5V/3A USB-C supply. The powered USB hub is powered independently and supplies both ESP32 nodes.
+The Pi is powered from the official 5V/3A USB-C supply. Both ESP32 nodes draw from the Pi's USB-A ports; there is no hub (ADR-012).
 
 ## GPIO pin summary
 
@@ -105,20 +115,29 @@ The Pi is powered from the official 5V/3A USB-C supply. The powered USB hub is p
 | 11 | SPI SCLK |
 | 14 | UART TXD (radar RX) |
 | 15 | UART RXD (radar TX) |
+| 6 | Glow LED red (header pin 31) |
+| 12 | Glow LED green (header pin 32) |
+| 13 | Glow LED blue (header pin 33) |
+| 16 | Leave free: claimed by the microphone overlay |
 | 17 | Touch IRQ (optional) |
 | 18 | I2S BCK (microphone) |
 | 19 | I2S LRCK (microphone) |
 | 20 | I2S DIN (microphone) |
+| 21 | Leave free: I2S data out of the microphone overlay |
+| 22 | Screen backlight |
 | 24 | SPI DC (touchscreen) |
 | 25 | SPI RESET (touchscreen) |
+| 26 | Button to GND (optional) |
 
-## /boot/config.txt changes required
+## config.txt changes required
 
-Add the following lines:
+The file is `/boot/firmware/config.txt` on Raspberry Pi OS Bookworm and later, `/boot/config.txt` before. `pi_setup.sh` adds these lines; they are listed for reference:
 
 dtparam=i2c_arm=on
-dtparam=i2s=on
 dtparam=spi=on
+enable_uart=1
 dtoverlay=disable-bt
+dtoverlay=googlevoicehat-soundcard
+dtoverlay=i2c-rtc,ds3231
 
-Then disable the serial console via raspi-config as described in the UART section above. Reboot before testing any sensors.
+The script also turns off the serial console. Reboot before testing any sensors.

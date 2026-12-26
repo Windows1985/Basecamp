@@ -1,0 +1,8 @@
+# Tests and notebooks
+-r requirements.txt
+pytest
+pygame
+ruff
+
+pandas>=2.0.0
+matplotlib>=3.8.0

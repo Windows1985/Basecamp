@@ -26,7 +26,7 @@ Published work using similar MESA-to-contactless transfer approaches reports a 5
 The MESA option was chosen over commercial wearables because PSG-validated labels are a qualitatively different signal from wearable estimates, and because the DAUA path is well-documented and approved specifically for academic research projects of this type.
 
 ## Consequences
-The transfer learning notebook trains a Random Forest on MESA features and saves the pretrained weights to data/mesa_pretrained.pkl. After 30 or more personal nights have been collected, fine-tuning loads the pretrained weights and continues training on personal data. The fine-tuned model replaces the heuristic-only personalisation layer for sessions after that threshold.
+The transfer learning notebook trains a Random Forest on MESA features and saves the pretrained weights to data/mesa_pretrained.pkl. After 30 or more personal nights have been collected, personalising refits the forest on MESA plus personal epochs, with the personal ones weighted higher (a Random Forest cannot continue training). The refitted model replaces the heuristic-only personalisation layer for sessions after that threshold.
 
 Per DAUA section 8, raw MESA data files must not be committed to this repository and must be deleted within three years of project completion. Pretrained model weights derived from MESA data may be committed once generated.
 

@@ -1,8 +1,8 @@
 """
 pipeline/staging.py — Three-class sleep stage classifier for Basecamp.
 
-Honest capability statement
-───────────────────────────
+What it can and cannot do
+─────────────────────────
 This classifier outputs three classes: WAKE, DEEP, LIGHT_REM.
 
 What it cannot do (without EEG):
@@ -19,9 +19,10 @@ Design: two-phase hybrid
 
   Phase 2 — ML personalisation (activates after STAGING_MIN_NIGHTS_ML labelled
     nights):
-    Random Forest trained on heuristic labels from prior sessions.  It learns
-    the user's personal deviations from generic thresholds.  The training labels
-    are heuristic results, not EEG ground truth — documented intentionally.
+    Random Forest trained on heuristic labels from prior sessions, using the
+    signals around each window rather than the window alone.  It smooths and
+    generalises the heuristic; it cannot be more correct than the heuristic,
+    because it has never seen EEG ground truth (see ADR-010 for that plan).
 
 Expected accuracy (population average, not personalised):
   WAKE      ~88 %   (clearest signal: elevated / irregular movement)
@@ -31,19 +32,18 @@ Expected accuracy (population average, not personalised):
 This module outputs a sleep depth index, not clinical PSG staging.
 """
 
-import logging
-import logging.handlers
 import os
-import sys
 import pickle
-from datetime import datetime, timezone
+import sys
+from bisect import bisect_left
 from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection, migrate_schema
+from pipeline.csi import load_csi_windows
+from server import config
 from server.config import (
     MOVEMENT_THRESHOLD_LOW,
     MOVEMENT_THRESHOLD_HIGH,
@@ -54,21 +54,11 @@ from server.config import (
     DEEP_RUN_MIN_WINDOWS,
     STAGING_MIN_NIGHTS_ML,
 )
+from server.daemon import setup_logging
+from server.db import connect
+from server.timeutil import to_unix
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-os.makedirs("logs", exist_ok=True)
-_handler = logging.handlers.RotatingFileHandler(
-    "logs/staging.log", maxBytes=5 * 1024 * 1024, backupCount=3
-)
-_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-_stream = logging.StreamHandler()
-_stream.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log = logging.getLogger("staging")
-log.setLevel(logging.INFO)
-log.addHandler(_handler)
-log.addHandler(_stream)
+log = setup_logging("staging")
 
 # ── Stage labels ───────────────────────────────────────────────────────────────
 WAKE      = "WAKE"
@@ -78,138 +68,85 @@ LIGHT_REM = "LIGHT_REM"
 STAGE_ENCODE = {WAKE: 0, LIGHT_REM: 1, DEEP: 2}
 AUDIO_ENCODE = {"silence": 0, "ambient": 1, "snore": 2}
 
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "staging_model.pkl")
+WINDOW_S = 30.0
+ONSET_WINDOWS = 10     # 5 minutes of continuous sleep
+SUSTAINED_WAKE = 0.8   # share of the wake threshold that counts when it lasts
+
+# Raise this when _build_ml_features changes; older saved models are then ignored
+MODEL_VERSION = 2
+
+
+def _model_path():
+    return os.path.join(config.MODEL_DIR, "staging_model.pkl")
 
 
 # ── Data loading ───────────────────────────────────────────────────────────────
-
-def _iso_to_unix(ts_str):
-    ts_str = str(ts_str).replace(" ", "T")
-    try:
-        dt = datetime.fromisoformat(ts_str)
-    except ValueError:
-        dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%S")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
 
 def _load_windows(session_id, db_path):
     """
     Load and align all sensor data for a session into 30-second window dicts.
     Returns [] if insufficient data.
     """
-    conn = get_connection(db_path)
-    try:
+    with connect(db_path) as conn:
         session = conn.execute(
-            "SELECT bed_entry, bed_exit FROM sleep_sessions WHERE id=?",
-            (session_id,),
+            "SELECT bed_entry, bed_exit FROM sleep_sessions WHERE id=?", (session_id,),
         ).fetchone()
         if session is None or not session["bed_exit"]:
             return []
-
-        bed_entry_str = session["bed_entry"]
-        bed_exit_str  = session["bed_exit"]
-
-        csi_rows = conn.execute(
-            """
-            SELECT timestamp,
-                   AVG(breathing_rate) AS br,
-                   AVG(movement_power) AS mp
-            FROM csi_readings
-            WHERE timestamp >= ? AND timestamp <= ?
-            GROUP BY timestamp
-            ORDER BY timestamp
-            """,
-            (bed_entry_str, bed_exit_str),
-        ).fetchall()
-
+        bounds = (session["bed_entry"], session["bed_exit"])
+        csi_rows = load_csi_windows(conn, *bounds)
+        # Audio events share this table with presence NULL; they say nothing about presence
         radar_rows = conn.execute(
-            """
-            SELECT timestamp, presence, still_distance, moving_distance
-            FROM radar_events
-            WHERE timestamp >= ? AND timestamp <= ?
-            ORDER BY timestamp
-            """,
-            (bed_entry_str, bed_exit_str),
+            "SELECT timestamp, presence, still_distance, moving_distance FROM radar_events "
+            "WHERE timestamp >= ? AND timestamp <= ? AND presence IS NOT NULL ORDER BY timestamp",
+            bounds,
         ).fetchall()
-
         audio_rows = conn.execute(
-            """
-            SELECT timestamp, tier
-            FROM audio_chunks
-            WHERE timestamp >= ? AND timestamp <= ?
-            ORDER BY timestamp
-            """,
-            (bed_entry_str, bed_exit_str),
+            "SELECT timestamp, tier FROM audio_chunks "
+            "WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp", bounds,
         ).fetchall()
-    finally:
-        conn.close()
 
     if not csi_rows:
         return []
 
-    # Audio lookup by unix timestamp rounded to nearest second
-    audio_map = {}
-    for r in audio_rows:
-        audio_map[round(_iso_to_unix(r["timestamp"]))] = r["tier"] or "silence"
-
-    # Radar: sorted list for forward-fill
-    radar_list = sorted(
-        [
-            {
-                "t":       _iso_to_unix(r["timestamp"]),
-                "presence": bool(r["presence"]),
-                "still":   float(r["still_distance"] or 0),
-                "moving":  float(r["moving_distance"] or 0),
-            }
-            for r in radar_rows
-        ],
-        key=lambda x: x["t"],
-    )
-
-    cur_presence = True   # assume present at bed entry
-    cur_still    = 0.5
-    cur_moving   = 0.0
-    radar_idx    = 0
+    radar_t = [to_unix(r["timestamp"]) for r in radar_rows]
+    audio_t = [to_unix(r["timestamp"]) for r in audio_rows]
+    movement = np.nan_to_num(
+        np.array([r["mp"] for r in csi_rows], dtype=float), nan=0.0)
 
     windows = []
-    for row in csi_rows:
-        w_unix = _iso_to_unix(row["timestamp"])
-        w_end  = w_unix + 30.0
+    for i, row in enumerate(csi_rows):
+        start = to_unix(row["timestamp"])
+        end = start + WINDOW_S
+        lo, hi = bisect_left(radar_t, start), bisect_left(radar_t, end)
+        if hi > lo:
+            # A single dropout must not decide the window: most readings win
+            inside = radar_rows[lo:hi]
+            presence = sum(r["presence"] for r in inside) * 2 >= len(inside)
+            latest = inside[-1]
+        else:
+            latest = radar_rows[lo - 1] if lo else None
+            presence = bool(latest["presence"]) if latest else True
 
-        # Forward-fill radar state up to this window's start
-        while radar_idx < len(radar_list) and radar_list[radar_idx]["t"] <= w_unix:
-            ev           = radar_list[radar_idx]
-            cur_presence = ev["presence"]
-            cur_still    = ev["still"]
-            cur_moving   = ev["moving"]
-            radar_idx   += 1
-
-        # Audio: nearest chunk within ±30 s
-        w_key = round(w_unix)
-        tier  = "silence"
-        for delta in (0, 30, -30, 15, -15, 20, -20, 45, -45):
-            if w_key + delta in audio_map:
-                tier = audio_map[w_key + delta]
-                break
-
-        br = float(row["br"]) if row["br"] is not None else float("nan")
-        mp = float(row["mp"]) if row["mp"] is not None else 0.0
-        if np.isnan(mp):
-            mp = 0.0
+        # The chunk whose start is closest to this window's, if it overlaps at all
+        j = bisect_left(audio_t, start)
+        near = min((k for k in (j - 1, j) if 0 <= k < len(audio_t)),
+                   key=lambda k: abs(audio_t[k] - start), default=None)
+        tier = "silence"
+        if near is not None and abs(audio_t[near] - start) < WINDOW_S:
+            tier = audio_rows[near]["tier"] or "silence"
 
         windows.append({
-            "window_start": w_unix,
-            "window_end":   w_end,
-            "br":           br,
-            "mp":           mp,
-            "presence":     cur_presence,
-            "still_dist":   cur_still,
-            "moving_dist":  cur_moving,
+            "window_start": start,
+            "window_end":   end,
+            "br":           float("nan") if row["br"] is None else float(row["br"]),
+            "mp":           float(movement[i]),
+            "mp_smooth":    float(np.median(movement[max(0, i - 2):i + 3])),
+            "presence":     bool(presence),
+            "still_dist":   float(latest["still_distance"] or 0) if latest else 0.5,
+            "moving_dist":  float(latest["moving_distance"] or 0) if latest else 0.0,
             "audio_tier":   tier,
         })
-
     return windows
 
 
@@ -218,35 +155,15 @@ def _load_windows(session_id, db_path):
 def load_thresholds(db_path):
     """
     Return the active personal_thresholds row as a SimpleNamespace, or None if
-    no active row exists or the table is not yet created.
+    this database has not been calibrated yet.
     """
-    try:
-        conn = get_connection(db_path)
-        try:
-            row = conn.execute(
-                """
-                SELECT computed_at, movement_low, movement_high,
-                       breathing_low, breathing_high, breathing_mean
-                FROM personal_thresholds
-                WHERE is_active = 1
-                ORDER BY computed_at DESC
-                LIMIT 1
-                """
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return None
-        return SimpleNamespace(
-            computed_at=row["computed_at"],
-            movement_low=float(row["movement_low"]),
-            movement_high=float(row["movement_high"]),
-            breathing_low=float(row["breathing_low"]),
-            breathing_high=float(row["breathing_high"]),
-            breathing_mean=float(row["breathing_mean"]),
-        )
-    except Exception:
-        return None
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT computed_at, movement_low, movement_high, "
+            "       breathing_low, breathing_high, breathing_mean "
+            "FROM personal_thresholds WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return SimpleNamespace(**dict(row)) if row else None
 
 
 # ── Heuristic ──────────────────────────────────────────────────────────────────
@@ -278,8 +195,9 @@ def _heuristic_single(w, regularity, thr=None):
     if not w["presence"] and mp < mp_low:
         return WAKE, False, False
 
-    # Step 2: movement gate
-    if mp > mp_high:
+    # Step 2: movement gate. Restless for minutes on end is awake at a lower level
+    # than a single movement, which is often just turning over.
+    if mp > mp_high or w.get("mp_smooth", 0.0) > SUSTAINED_WAKE * mp_high:
         return WAKE, False, False
 
     # Step 3: breathing validity
@@ -289,9 +207,11 @@ def _heuristic_single(w, regularity, thr=None):
         probable_rem = w["audio_tier"] == "snore"
         return LIGHT_REM, probable_rem, False
 
-    # Step 4: deep candidate (run enforcement applied by caller)
+    # Step 4: deep candidate (run enforcement applied by caller). Uses movement
+    # smoothed over 2.5 min: one twitch does not end deep sleep.
+    calm = w.get("mp_smooth", mp) < mp_low
     deep_candidate = (
-        mp < mp_low
+        calm
         and br_min <= br <= br_max
         and regularity > REGULARITY_THRESHOLD_HIGH
         and w["audio_tier"] in ("silence", "ambient")
@@ -300,7 +220,7 @@ def _heuristic_single(w, regularity, thr=None):
     # Step 5: REM indicator
     probable_rem = (
         w["audio_tier"] == "snore"
-        or (regularity < REGULARITY_THRESHOLD_LOW and mp < mp_low)
+        or (regularity < REGULARITY_THRESHOLD_LOW and calm)
     )
 
     return LIGHT_REM, probable_rem, deep_candidate
@@ -378,15 +298,31 @@ def _apply_min_duration(stages, probable_rem):
 
 # ── ML layer ───────────────────────────────────────────────────────────────────
 
-def _build_ml_features(windows, heuristic_stages, sleep_onset_idx):
+def _sleep_onset(stages):
+    """
+    Index of the first sleep that lasts ONSET_WINDOWS; without any, of the first sleep.
+
+    Lying still for half a minute right after lights-out looks like sleep. Counting
+    that as the onset gave a latency of 0 minutes on one night in five.
+    """
+    asleep = [s != WAKE for s in stages]
+    for i in range(len(asleep) - ONSET_WINDOWS + 1):
+        if all(asleep[i:i + ONSET_WINDOWS]):
+            return i
+    return asleep.index(True) if True in asleep else len(asleep)
+
+
+def _build_ml_features(windows, sleep_onset_idx):
+    """
+    Signal features per window. The heuristic stage itself is left out: it is the
+    training label, and a model given its own label just copies it.
+    """
     n          = len(windows)
     mp_arr     = np.array([w["mp"] for w in windows])
     br_arr     = np.array([w["br"] for w in windows], dtype=float)
     total_dur  = max(1.0, windows[-1]["window_end"] - windows[0]["window_start"])
 
     X          = []
-    prev_stage = WAKE
-    cnt        = 0
 
     for i, w in enumerate(windows):
         lo5 = max(0, i - 2)
@@ -398,9 +334,6 @@ def _build_ml_features(windows, heuristic_stages, sleep_onset_idx):
         reg          = _compute_regularity(br_arr, i)
         hour_of_nite = (w["window_start"] - windows[0]["window_start"]) / total_dur
         onset_hr     = max(0.0, i - sleep_onset_idx) * 30.0 / 3600.0
-
-        hs = heuristic_stages[i]
-        cnt = cnt + 1 if hs == prev_stage else 1
 
         feat = [
             w["mp"],
@@ -414,91 +347,67 @@ def _build_ml_features(windows, heuristic_stages, sleep_onset_idx):
             float(np.std(mp_roll)),
             float(np.mean(br_valid)) if len(br_valid) else 14.0,
             float(np.std(br_valid))  if len(br_valid) else 1.0,
-            float(STAGE_ENCODE.get(prev_stage, 0)),
-            float(cnt),
             float(w["presence"]),
-            float(STAGE_ENCODE.get(hs, 0)),
         ]
         X.append(feat)
-        prev_stage = hs
 
     return np.array(X)
 
 
-def _session_count(db_path):
-    conn = get_connection(db_path)
+def _load_model():
+    """The saved staging model, or None if missing, unreadable or outdated."""
     try:
-        return conn.execute("SELECT COUNT(*) FROM sleep_sessions").fetchone()[0]
-    finally:
-        conn.close()
+        with open(_model_path(), "rb") as f:
+            saved = pickle.load(f)
+        if isinstance(saved, dict) and saved.get("version") == MODEL_VERSION:
+            return saved["model"]
+        log.info("Ignoring a staging model from an older version")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"Staging model unreadable: {e}")
+    return None
 
 
-def _apply_ml_layer(windows, heuristic_stages, probable_rem, db_path):
+def _apply_ml_layer(windows, heuristic_stages, db_path):
     """Blend ML predictions with heuristic. Returns (final, ml_labels, ml_conf, source)."""
-    n_sessions = _session_count(db_path)
-    model_path = os.path.abspath(MODEL_PATH)
+    blank = [None] * len(windows)
+    heuristic_only = (list(heuristic_stages), blank, blank, "heuristic")
 
-    null_return = (
-        list(heuristic_stages),
-        [None] * len(heuristic_stages),
-        [None] * len(heuristic_stages),
-        "heuristic",
-    )
+    with connect(db_path) as conn:
+        nights = conn.execute(
+            "SELECT COUNT(DISTINCT session_id) FROM sleep_stages").fetchone()[0]
+    model = _load_model() if nights >= STAGING_MIN_NIGHTS_ML else None
+    if model is None:
+        return heuristic_only
 
-    if n_sessions < STAGING_MIN_NIGHTS_ML or not os.path.exists(model_path):
-        return null_return
-
+    onset = _sleep_onset(heuristic_stages)
     try:
-        with open(model_path, "rb") as f:
-            model = pickle.load(f)
-    except Exception:
-        return null_return
+        partial = model.predict_proba(_build_ml_features(windows, onset))
+    except Exception as e:
+        log.warning(f"Staging model failed, using the heuristic: {e}")
+        return heuristic_only
+    # A model that never saw a class has no column for it
+    proba = np.zeros((len(windows), 3))
+    proba[:, [int(c) for c in model.classes_]] = partial
 
-    sleep_onset_idx = next(
-        (i for i, s in enumerate(heuristic_stages) if s != WAKE), 0
+    stages = [WAKE, LIGHT_REM, DEEP]
+    heuristic_w = 0.40 if nights >= 30 else 0.60
+    votes = (1.0 - heuristic_w) * proba
+    votes[np.arange(len(windows)), [STAGE_ENCODE[s] for s in heuristic_stages]] += heuristic_w
+    return (
+        [stages[k] for k in votes.argmax(axis=1)],
+        [stages[k] for k in proba.argmax(axis=1)],
+        [float(p) for p in proba.max(axis=1)],
+        "ml_weighted",
     )
-
-    X = _build_ml_features(windows, heuristic_stages, sleep_onset_idx)
-
-    # If model was trained with a different number of features, fall back
-    expected = getattr(model, "_basecamp_n_features", X.shape[1])
-    if X.shape[1] != expected:
-        # Trim or pad to match
-        if X.shape[1] > expected:
-            X = X[:, :expected]
-        else:
-            X = np.pad(X, ((0, 0), (0, expected - X.shape[1])))
-
-    try:
-        proba     = model.predict_proba(X)
-        ml_preds  = model.predict(X)
-    except Exception:
-        return null_return
-
-    label_map  = {0: WAKE, 1: LIGHT_REM, 2: DEEP}
-    ml_labels  = [label_map.get(int(c), LIGHT_REM) for c in ml_preds]
-    ml_conf    = [float(np.max(p)) for p in proba]
-
-    heuristic_w = 0.40 if n_sessions >= 30 else 0.60
-    ml_w        = 1.0 - heuristic_w
-    STAGE_LIST  = [WAKE, LIGHT_REM, DEEP]
-
-    final = []
-    for i, hs in enumerate(heuristic_stages):
-        h_vec        = np.zeros(3)
-        h_vec[STAGE_ENCODE[hs]] = 1.0
-        blended      = heuristic_w * h_vec + ml_w * proba[i]
-        final.append(STAGE_LIST[int(np.argmax(blended))])
-
-    return final, ml_labels, ml_conf, "ml_weighted"
 
 
 # ── DB write ───────────────────────────────────────────────────────────────────
 
 def _write_stages(session_id, windows, final_stages, heuristic_stages,
                   probable_rem, ml_stages, ml_conf, source, db_path):
-    conn = get_connection(db_path)
-    try:
+    with connect(db_path) as conn:
         conn.execute("DELETE FROM sleep_stages WHERE session_id=?", (session_id,))
         rows = [
             (
@@ -523,18 +432,16 @@ def _write_stages(session_id, windows, final_stages, heuristic_stages,
             """,
             rows,
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
 
 def _derive_metrics(windows, final_stages, probable_rem):
     n          = len(windows)
-    WIN_MIN    = 0.5   # 30 s per window
+    WIN_MIN    = WINDOW_S / 60
 
-    onset_idx  = next((i for i, s in enumerate(final_stages) if s != WAKE), n)
+    onset_idx  = _sleep_onset(final_stages)
+    onset_t    = windows[onset_idx]["window_start"] if onset_idx < n else windows[-1]["window_end"]
     deep_cnt   = sum(1 for s in final_stages if s == DEEP)
     light_cnt  = sum(1 for s in final_stages if s == LIGHT_REM)
     wake_post  = sum(1 for i, s in enumerate(final_stages)
@@ -569,10 +476,10 @@ def _derive_metrics(windows, final_stages, probable_rem):
         "light_rem_minutes":           light_cnt * WIN_MIN,
         "wake_minutes":                wake_post * WIN_MIN,
         "deep_sleep_proportion":       round(deep_cnt  / total_slp, 4) if total_slp else 0.0,
-        "rem_proportion_estimate":     round(rem_cnt   / light_cnt, 4) if light_cnt else 0.0,
-        "rem_proportion":              round(rem_cnt   / light_cnt, 4) if light_cnt else 0.0,
+        # Share of sleep, like deep_sleep_proportion: that is what the 25 % target means
+        "rem_proportion":              round(rem_cnt   / total_slp, 4) if total_slp else 0.0,
         "sleep_onset_window":          onset_idx,
-        "sleep_onset_latency_minutes": round(onset_idx * WIN_MIN, 2),
+        "sleep_onset_latency_minutes": round((onset_t - windows[0]["window_start"]) / 60, 2),
         "awakening_count":             awakenings,
         "longest_deep_block_minutes":  best_deep * WIN_MIN,
         "sleep_efficiency":            round(total_slp / n, 4) if n else 0.0,
@@ -586,8 +493,6 @@ def classify_session(session_id, db_path):
     Classify all 30-second windows of a sleep session.
     Writes to sleep_stages table.  Returns dict of derived metrics (empty on failure).
     """
-    migrate_schema(db_path)
-
     thr = load_thresholds(db_path)
     if thr is not None:
         log.info(
@@ -620,7 +525,7 @@ def classify_session(session_id, db_path):
 
     # Phase 2: ML blend
     final, ml_labels, ml_conf, source = _apply_ml_layer(
-        windows, heuristic, prob_rem, db_path
+        windows, heuristic, db_path
     )
 
     # Restrict probable_rem to LIGHT_REM windows only
@@ -647,65 +552,21 @@ def retrain_staging_model(db_path):
     except ImportError:
         return False
 
-    # Find all sessions that have been staged
-    conn = get_connection(db_path)
-    try:
-        sess_rows = conn.execute(
-            "SELECT DISTINCT session_id FROM sleep_stages ORDER BY session_id"
-        ).fetchall()
-    finally:
-        conn.close()
-
-    if not sess_rows:
-        return False
+    with connect(db_path) as conn:
+        labels = {}
+        for r in conn.execute(
+                "SELECT session_id, window_start, heuristic_stage FROM sleep_stages"):
+            labels.setdefault(r["session_id"], {})[round(r["window_start"])] = r["heuristic_stage"]
 
     X_all, y_all = [], []
-
-    for sess_row in sess_rows:
-        sid = sess_row["session_id"]
-
-        # Reload raw window data for this session
-        windows = _load_windows(sid, db_path)
-        if not windows:
+    for sid, by_time in labels.items():
+        windows = [w for w in _load_windows(sid, db_path) if round(w["window_start"]) in by_time]
+        if len(windows) < 10:
             continue
-
-        # Load persisted heuristic labels
-        conn2 = get_connection(db_path)
-        try:
-            label_rows = conn2.execute(
-                "SELECT window_start, heuristic_stage FROM sleep_stages "
-                "WHERE session_id=? ORDER BY window_start",
-                (sid,),
-            ).fetchall()
-        finally:
-            conn2.close()
-
-        if not label_rows:
-            continue
-
-        # Align labels to windows by window_start (float proximity)
-        label_map = {r["window_start"]: r["heuristic_stage"] for r in label_rows}
-        aligned_w, aligned_s = [], []
-        for w in windows:
-            # Try exact match first, then nearest within 5 s
-            label = label_map.get(w["window_start"])
-            if label is None:
-                nearest = min(label_map.keys(), key=lambda t: abs(t - w["window_start"]))
-                if abs(nearest - w["window_start"]) < 5.0:
-                    label = label_map[nearest]
-            if label:
-                aligned_w.append(w)
-                aligned_s.append(label)
-
-        if len(aligned_w) < 10:
-            continue
-
-        onset_idx = next((i for i, s in enumerate(aligned_s) if s != WAKE), 0)
-        X_sess    = _build_ml_features(aligned_w, aligned_s, onset_idx)
-
-        for i, feat_row in enumerate(X_sess):
-            X_all.append(feat_row)
-            y_all.append(STAGE_ENCODE.get(aligned_s[i], 1))
+        stages = [by_time[round(w["window_start"])] for w in windows]
+        onset = _sleep_onset(stages)
+        X_all.extend(_build_ml_features(windows, onset))
+        y_all.extend(STAGE_ENCODE.get(s, 1) for s in stages)
 
     if len(X_all) < 50:
         return False
@@ -720,11 +581,10 @@ def retrain_staging_model(db_path):
         n_estimators=100, max_depth=8, random_state=42, class_weight="balanced"
     )
     model.fit(X_arr, y_arr)
-    model._basecamp_n_features = X_arr.shape[1]
 
-    model_path = os.path.abspath(MODEL_PATH)
-    os.makedirs(os.path.dirname(model_path), exist_ok=True)
-    with open(model_path, "wb") as f:
-        pickle.dump(model, f)
-
+    os.makedirs(config.MODEL_DIR, exist_ok=True)
+    temporary = _model_path() + ".tmp"
+    with open(temporary, "wb") as f:
+        pickle.dump({"version": MODEL_VERSION, "model": model}, f)
+    os.replace(temporary, _model_path())
     return True

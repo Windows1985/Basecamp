@@ -13,10 +13,7 @@ Run:
 """
 import os
 import sys
-import sqlite3
 import tempfile
-import threading
-import time
 from datetime import datetime, timezone, timedelta
 
 import numpy as np
@@ -26,23 +23,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from pipeline.csi_synthetic import (
     generate_synthetic_csi,
     csi_to_variance_signal,
-    compute_subcarrier_variance,
-    CSI_NULL_SUBCARRIERS,
-    CSI_PILOT_SUBCARRIERS,
 )
 from pipeline.csi import extract_window_features, extract_csi_features
 from server.db import init_db, get_connection
 
 PASS = "PASS"
 FAIL = "FAIL"
-_results = []
 
 
 def _record(name, passed, msg=""):
-    status = PASS if passed else FAIL
-    _results.append((name, status, msg))
-    icon = "✓" if passed else "✗"
-    print(f"  {icon} {status}  {msg}" if msg else f"  {icon} {status}")
+    print(f"  {PASS if passed else FAIL}  {msg}")
+    assert passed, f"{name}: {msg}"
 
 
 def _make_temp_db():
@@ -131,7 +122,7 @@ def test_breathing_recovery():
 
         status = PASS if passed else FAIL
         print(
-            f"  {bpm:>10} | {recovered:>13.2f} | {error if not np.isnan(error) else '   N/A':>11.2f} | {status}"
+            f"  {bpm:>10} | {recovered:>13.2f} | {error:>11.2f} | {status}"
         )
         if not passed:
             all_pass = False
@@ -142,7 +133,6 @@ def test_breathing_recovery():
         f"All {len(target_rates)} rates within ±{tolerance} BPM" if all_pass
         else f"Some rates outside ±{tolerance} BPM tolerance",
     )
-    return all_pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -187,7 +177,6 @@ def test_movement_detection():
 
     if not window_powers:
         _record("test_movement_detection", False, "No windows processed")
-        return False
 
     # Identify which windows are directly touched by a movement event.
     # A movement at time mt with duration movement_duration occupies window
@@ -204,7 +193,6 @@ def test_movement_detection():
 
     if not quiet_indices or not movement_window_indices:
         _record("test_movement_detection", False, "Could not separate movement/quiet windows")
-        return False
 
     mean_movement_power = np.mean([window_powers[i] for i in movement_window_indices])
     mean_quiet_power = np.mean([window_powers[i] for i in quiet_indices])
@@ -219,7 +207,6 @@ def test_movement_detection():
         passed,
         f"Movement power {ratio:.1f}× quiet power" if passed else f"Ratio {ratio:.1f}× — too low",
     )
-    return passed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -261,7 +248,6 @@ def test_multinode_fusion():
 
     if not results_good or not results_bad:
         _record("test_multinode_fusion", False, "No results from one or both nodes")
-        return False
 
     # Simulate the fusion logic from pipeline/csi.py
     def fuse_two(r_good, r_bad):
@@ -296,7 +282,6 @@ def test_multinode_fusion():
         f"Fused BPM {fused_bpm:.2f} within ±1 BPM of {target_bpm}" if passed
         else f"Fused BPM {fused_bpm:.2f} error {error_fused:.2f} BPM",
     )
-    return passed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -344,7 +329,8 @@ def test_parser_robustness():
 
     # Also verify the valid CSV case produces correct complex values
     try:
-        csi = _parse_csv_line("ts,mac,0,[4,3,2,1]")  # imag0=4,real0=3 → 3+4j; imag1=2,real1=1 → 1+2j
+        # Pairs are imaginary, real: 4,3 -> 3+4j and 2,1 -> 1+2j
+        csi = _parse_csv_line("ts,mac,0,[4,3,2,1]")
         expected = np.array([3 + 4j, 1 + 2j])
         close = np.allclose(csi, expected)
         print(f"  {'PASS' if close else 'FAIL'} CSV complex values: {csi} == {expected}")
@@ -354,8 +340,8 @@ def test_parser_robustness():
         print(f"  FAIL CSV value check: {exc}")
         all_ok = False
 
-    _record("test_parser_robustness", all_ok, "All parser cases handled correctly" if all_ok else "Parser failures")
-    return all_ok
+    _record("test_parser_robustness", all_ok,
+            "All parser cases handled correctly" if all_ok else "Parser failures")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -429,7 +415,6 @@ def test_e2e_ingestion():
 
         if not fused_rows:
             _record("test_e2e_ingestion", False, "No fused rows in csi_readings")
-            return False
 
         bpms = [r["breathing_rate"] for r in fused_rows]
         mean_bpm = float(np.mean(bpms))
@@ -446,7 +431,6 @@ def test_e2e_ingestion():
             f"Mean {mean_bpm:.2f} BPM, {n_readings} rows written" if passed
             else f"Mean {mean_bpm:.2f} BPM (off target) or {n_readings} rows",
         )
-        return passed
 
     finally:
         try:
@@ -455,46 +439,6 @@ def test_e2e_ingestion():
             pass
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Runner
-# ─────────────────────────────────────────────────────────────────────────────
-
-def run_all():
-    print("=" * 60)
-    print("Basecamp CSI Pipeline Test Suite")
-    print("=" * 60)
-
-    tests = [
-        ("Breathing Recovery Accuracy", test_breathing_recovery),
-        ("Movement Detection",          test_movement_detection),
-        ("Multi-node Fusion",           test_multinode_fusion),
-        ("Parser Robustness",           test_parser_robustness),
-        ("End-to-End Ingestion",        test_e2e_ingestion),
-    ]
-
-    for name, fn in tests:
-        try:
-            fn()
-        except Exception as exc:
-            import traceback
-            _record(name, False, f"Unhandled exception: {exc}")
-            traceback.print_exc()
-
-    # ── Summary ───────────────────────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("SUMMARY")
-    print("=" * 60)
-    passed = sum(1 for _, s, _ in _results if s == PASS)
-    total = len(_results)
-    for name, status, msg in _results:
-        icon = "✓" if status == PASS else "✗"
-        print(f"  {icon} [{status}] {name}: {msg}")
-    print(f"\n{passed}/{total} tests passed")
-    print("=" * 60)
-
-    return passed == total
-
-
 if __name__ == "__main__":
-    ok = run_all()
-    sys.exit(0 if ok else 1)
+    import pytest
+    sys.exit(pytest.main([__file__, "-v"]))

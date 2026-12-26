@@ -9,6 +9,15 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server.crash_notify as cn
+from server import config
+
+
+def setUpModule():
+    config.NTFY_ENABLED = True   # urlopen is patched in every test
+
+
+def tearDownModule():
+    config.NTFY_ENABLED = False
 
 
 def _make_mock_response(status=200):
@@ -34,7 +43,7 @@ class TestNotifyCrashRequest(unittest.TestCase):
 
     def _captured_request(self, failure_count, last_error=None):
         """Call notify_crash and return the parsed JSON body sent to ntfy."""
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.return_value = _make_mock_response(200)
             cn.notify_crash("basecamp-logger", failure_count, last_error)
             call_args = mock_open.call_args[0][0]
@@ -42,14 +51,14 @@ class TestNotifyCrashRequest(unittest.TestCase):
 
     def test_first_failure_default_priority(self):
         body = self._captured_request(1)
-        self.assertEqual(body["priority"], "default")
+        self.assertEqual(body["priority"], 3)
         self.assertIn("warning", body["tags"])
         self.assertEqual(body["title"], "Basecamp: basecamp-logger crashed")
         self.assertIn("1 time(s)", body["message"])
 
     def test_third_failure_high_priority(self):
         body = self._captured_request(3)
-        self.assertEqual(body["priority"], "high")
+        self.assertEqual(body["priority"], 4)
         self.assertIn("rotating_light", body["tags"])
         self.assertIn("3 time(s)", body["message"])
 
@@ -61,19 +70,19 @@ class TestNotifyCrashRequest(unittest.TestCase):
         self.assertNotIn("x" * 201, body["message"])
 
     def test_returns_true_on_success(self):
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.return_value = _make_mock_response(200)
             result = cn.notify_crash("basecamp-logger", 1)
         self.assertTrue(result)
 
     def test_returns_false_on_network_error(self):
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.side_effect = ConnectionError("unreachable")
             result = cn.notify_crash("basecamp-logger", 1)
         self.assertFalse(result)
 
     def test_never_raises_on_network_error(self):
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.side_effect = OSError("network failure")
             try:
                 cn.notify_crash("basecamp-logger", 1)
@@ -95,7 +104,7 @@ class TestFailureCountDB(unittest.TestCase):
         os.unlink(self.tmp.name)
 
     def _call_notify(self, failure_count=1):
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.return_value = _make_mock_response(200)
             cn.notify_crash("svc", failure_count)
 
@@ -106,12 +115,10 @@ class TestFailureCountDB(unittest.TestCase):
         self.assertEqual(cn._get_failure_count("svc"), 2)
 
     def test_count_resets_on_new_date(self):
-        with patch("server.crash_notify.date") as mock_date:
-            mock_date.today.return_value = __import__("datetime").date(2026, 6, 9)
+        with patch("server.crash_notify.night_date", return_value="2026-06-09"):
             self._call_notify(1)
 
-        with patch("server.crash_notify.date") as mock_date:
-            mock_date.today.return_value = __import__("datetime").date(2026, 6, 10)
+        with patch("server.crash_notify.night_date", return_value="2026-06-10"):
             count = cn._get_failure_count("svc")
         self.assertEqual(count, 0)
 
@@ -135,10 +142,9 @@ class TestNotifyRecovery(unittest.TestCase):
     def _seed_failure(self, daemon_name, count):
         """Insert a failure record directly into the DB."""
         import sqlite3
-        from datetime import date
         conn = sqlite3.connect(self.tmp.name)
         cn._ensure_table(conn)
-        today = date.today().isoformat()
+        today = cn.night_date()
         conn.execute(
             """INSERT INTO daemon_failures (daemon_name, date, failure_count)
                VALUES (?, ?, ?)
@@ -150,21 +156,21 @@ class TestNotifyRecovery(unittest.TestCase):
 
     def test_sends_notification_when_failures_exist(self):
         self._seed_failure("svc", 2)
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.return_value = _make_mock_response(200)
             result = cn.notify_recovery("svc")
             self.assertTrue(result)
             self.assertTrue(mock_open.called)
 
     def test_skips_notification_when_no_failures(self):
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             result = cn.notify_recovery("svc")
         self.assertFalse(result)
         self.assertFalse(mock_open.called)
 
     def test_returns_false_silently_on_network_error(self):
         self._seed_failure("svc", 1)
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.side_effect = OSError("network failure")
             try:
                 result = cn.notify_recovery("svc")
@@ -174,12 +180,25 @@ class TestNotifyRecovery(unittest.TestCase):
 
     def test_recovery_notification_is_low_priority(self):
         self._seed_failure("svc", 1)
-        with patch("server.crash_notify.urllib.request.urlopen") as mock_open:
+        with patch("server.notify.urllib.request.urlopen") as mock_open:
             mock_open.return_value = _make_mock_response(200)
             cn.notify_recovery("svc")
             call_args = mock_open.call_args[0][0]
             body = json.loads(call_args.data.decode())
-        self.assertEqual(body["priority"], "low")
+        self.assertEqual(body["priority"], 2)
+
+
+class TestThrottling(unittest.TestCase):
+    """A crash loop restarts every 10 s; it must not push every 10 s."""
+
+    def test_pushes_are_spaced_out(self):
+        self.assertEqual([n for n in range(1, 101) if cn.should_push(n)], [1, 3, 10, 50, 100])
+
+    def test_normal_stop_is_not_a_crash(self):
+        with patch.dict(os.environ, {"SERVICE_RESULT": "success"}), \
+                patch("server.notify.urllib.request.urlopen") as mock_open:
+            self.assertEqual(cn.main(["x", "basecamp-logger.service"]), 0)
+        self.assertFalse(mock_open.called)
 
 
 if __name__ == "__main__":

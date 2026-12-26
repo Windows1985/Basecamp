@@ -1,382 +1,305 @@
 """
-Audio chunker daemon — records from INMP441 I2S mic in 30-second chunks,
+Audio chunker daemon -- records from the INMP441 I2S mic in 30-second chunks,
 classifies each chunk as silence/ambient/snore, and persists to DB + disk.
 """
 import os
-import sys
-import signal
-import threading
-import time
-import logging
-import logging.handlers
-import tempfile
 import subprocess
-from datetime import datetime
+import sys
+import time
+from datetime import timedelta
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from server.config import (
-    DB_PATH,
-    AUDIO_SAMPLE_RATE,
     AUDIO_CHUNK_SECONDS,
-    SILENCE_THRESHOLD,
-    SNORE_THRESHOLD,
-    SNORE_FREQ_LOW,
-    SNORE_FREQ_HIGH,
+    AUDIO_DIR,
+    AUDIO_SAMPLE_RATE,
+    DB_PATH,
     MOCK_HARDWARE,
+    SILENCE_THRESHOLD,
+    SNORE_FREQ_HIGH,
+    SNORE_FREQ_LOW,
+    SNORE_THRESHOLD,
 )
-from server.db import init_db, get_connection
+from scipy.signal import butter, resample_poly, sosfilt
 
-# ---------------------------------------------------------------------------
-# Hardware imports
-# ---------------------------------------------------------------------------
+from server.daemon import Heartbeat, on_shutdown, setup_logging
+from server.db import connect, init_db
+from server.timeutil import utcnow
+
 try:
     import sounddevice as sd
-    _SD_AVAILABLE = True
-except ImportError:
-    _SD_AVAILABLE = False
+except (ImportError, OSError):   # OSError: package installed without PortAudio
+    sd = None
 
-try:
-    import soundfile as sf
-    _SF_AVAILABLE = True
-except ImportError:
-    _SF_AVAILABLE = False
+log = setup_logging("audio")
 
-try:
-    from scipy.io import wavfile as _wavfile
-    from scipy.signal import butter, sosfilt
-    _SCIPY_AVAILABLE = True
-except ImportError:
-    _SCIPY_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
-# Logging
+# Analysis
 # ---------------------------------------------------------------------------
-os.makedirs("logs", exist_ok=True)
-_handler = logging.handlers.RotatingFileHandler(
-    "logs/audio.log", maxBytes=5 * 1024 * 1024, backupCount=3
-)
-_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-_stream = logging.StreamHandler()
-_stream.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log = logging.getLogger("audio")
-log.setLevel(logging.INFO)
-log.addHandler(_handler)
-log.addHandler(_stream)
-
-AUDIO_DIR = "data/audio"
-
-# ---------------------------------------------------------------------------
-# Audio helpers
-# ---------------------------------------------------------------------------
-
 def _rms(arr):
-    return float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+    return float(np.sqrt(np.mean(np.square(arr))))
 
 
-def _snore_band_rms(arr, sample_rate):
-    """Bandpass-filter arr to snore band and return RMS."""
-    if _SCIPY_AVAILABLE:
-        nyq = sample_rate / 2.0
-        low  = SNORE_FREQ_LOW  / nyq
-        high = SNORE_FREQ_HIGH / nyq
-        low  = max(1e-4, min(low, 0.9999))
-        high = max(low + 1e-4, min(high, 0.9999))
-        sos = butter(4, [low, high], btype="band", output="sos")
-        filtered = sosfilt(sos, arr.astype(np.float64))
-        return float(np.sqrt(np.mean(filtered ** 2)))
-    # Fallback: crude energy in frequency bins via FFT
-    spectrum = np.abs(np.fft.rfft(arr.astype(np.float64)))
-    freqs    = np.fft.rfftfreq(len(arr), 1.0 / sample_rate)
-    mask     = (freqs >= SNORE_FREQ_LOW) & (freqs <= SNORE_FREQ_HIGH)
-    if not np.any(mask):
-        return 0.0
-    return float(np.sqrt(np.mean(spectrum[mask] ** 2))) / len(arr)
+def _to_float(arr):
+    """Samples as float64 in [-1, 1] with the microphone's DC offset removed."""
+    if np.issubdtype(arr.dtype, np.integer):
+        arr = arr / float(np.iinfo(arr.dtype).max)
+    arr = arr.astype(np.float64)
+    return arr - arr.mean() if arr.size else arr
+
+
+def _snore_band(samples, sample_rate):
+    """Bandpass-filter to the snore band."""
+    sos = butter(
+        4, [SNORE_FREQ_LOW, min(SNORE_FREQ_HIGH, sample_rate / 2.0 * 0.99)],
+        btype="band", fs=sample_rate, output="sos",
+    )
+    return sosfilt(sos, samples)
 
 
 def _classify(arr, sample_rate):
     """Returns ('silence'|'ambient'|'snore', band_rms)."""
-    # Normalise 32-bit int to float [-1, 1] for threshold comparison
-    if arr.dtype in (np.int32, np.int16):
-        scale = float(np.iinfo(arr.dtype).max)
-        farr  = arr.astype(np.float64) / scale
-    else:
-        farr = arr.astype(np.float64)
-
-    chunk_rms = float(np.sqrt(np.mean(farr ** 2)))
-    if chunk_rms < SILENCE_THRESHOLD:
+    samples = _to_float(arr)
+    if samples.size == 0 or _rms(samples) < SILENCE_THRESHOLD:
         return "silence", 0.0
-
-    band_rms = _snore_band_rms(farr, sample_rate)
-    if band_rms >= SNORE_THRESHOLD:
-        return "snore", band_rms
-    return "ambient", band_rms
+    band_rms = _rms(_snore_band(samples, sample_rate))
+    return ("snore" if band_rms >= SNORE_THRESHOLD else "ambient"), band_rms
 
 
-def _ffmpeg_available():
+def _band_envelope(arr, sample_rate):
+    """Snore-band loudness, one value per whole second."""
+    band = _snore_band(_to_float(arr), sample_rate)
+    seconds = len(band) // sample_rate
+    frames = band[:seconds * sample_rate].reshape(seconds, sample_rate)
+    return np.sqrt(np.mean(frames ** 2, axis=1))
+
+
+class SnorePauseDetector:
+    """
+    Flags snoring that stops for 10-60 s and then starts again.
+
+    That is the audible outline of an obstructive apnea; an ordinary gap between
+    snores lasts 2-4 s. It is a prompt to look closer, not a diagnosis. Feed it one
+    loudness value per second; it returns the pause's start time when one ends.
+    """
+
+    MIN_PAUSE = 10
+    MAX_PAUSE = 60
+    MIN_SNORES = 3        # snoring seconds needed within LOOKBACK before the pause
+    LOOKBACK = 30
+    MAX_FEED_GAP = 5      # a longer hole in the recording voids the evidence
+
+    def __init__(self, threshold=SNORE_THRESHOLD):
+        self._threshold = threshold
+        self._snores = []
+        self._last_feed = None
+
+    def feed(self, when, loudness):
+        if self._last_feed and (when - self._last_feed).total_seconds() > self.MAX_FEED_GAP:
+            self._snores = []
+        self._last_feed = when
+        if loudness < self._threshold:
+            return None
+
+        pause_start = None
+        if self._snores:
+            last = self._snores[-1]
+            pause = (when - last).total_seconds() - 1
+            before = [t for t in self._snores
+                      if (last - t).total_seconds() <= self.LOOKBACK]
+            if (self.MIN_PAUSE <= pause <= self.MAX_PAUSE
+                    and len(before) >= self.MIN_SNORES):
+                pause_start = last + timedelta(seconds=1)
+        self._snores = self._snores[-self.LOOKBACK:] + [when]
+        return pause_start
+
+
+# ---------------------------------------------------------------------------
+# Storage
+# ---------------------------------------------------------------------------
+def _save_audio(arr, sample_rate, name, tier):
+    """Save a chunk as Opus, or .npz when ffmpeg is unavailable. Returns the path."""
+    os.makedirs(AUDIO_DIR, exist_ok=True)
+    base = os.path.join(AUDIO_DIR, f"{name}_{tier}")
+    pcm = np.clip(_to_float(arr), -1.0, 1.0)
     try:
         subprocess.run(
-            ["ffmpeg", "-version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
+            ["ffmpeg", "-y", "-loglevel", "error",
+             "-f", "f32le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+             "-c:a", "libopus", "-b:a", "96k" if tier == "snore" else "32k",
+             f"{base}.opus"],
+            input=pcm.astype("<f4").tobytes(),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=30,
         )
-        return True
-    except Exception:
-        return False
+        return f"{base}.opus"
+    except (OSError, subprocess.SubprocessError) as e:
+        if not isinstance(e, FileNotFoundError):
+            log.error(f"ffmpeg encode failed: {e} -- saving npz instead")
+        if os.path.exists(f"{base}.opus"):
+            os.unlink(f"{base}.opus")
+    np.savez_compressed(f"{base}.npz", audio=pcm.astype(np.float32), sample_rate=sample_rate)
+    return f"{base}.npz"
 
-
-_FFMPEG = None
-
-
-def _save_audio(arr, sample_rate, ts_str, tier):
-    """
-    Save chunk as opus via ffmpeg, or .npz fallback.
-    Returns the saved file path.
-    """
-    global _FFMPEG
-    if _FFMPEG is None:
-        _FFMPEG = _ffmpeg_available()
-
-    os.makedirs(AUDIO_DIR, exist_ok=True)
-    bitrate = "96k" if tier == "snore" else "32k"
-
-    if _FFMPEG:
-        opus_path = os.path.join(AUDIO_DIR, f"{ts_str}_{tier}.opus")
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            if _SF_AVAILABLE:
-                sf.write(tmp_path, arr, sample_rate, subtype="PCM_32")
-            elif _SCIPY_AVAILABLE:
-                _wavfile.write(tmp_path, sample_rate, arr)
-            else:
-                np.save(tmp_path.replace(".wav", ".npy"), arr)
-                raise RuntimeError("No WAV writer available")
-
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", tmp_path,
-                    "-c:a", "libopus", "-b:a", bitrate,
-                    opus_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            return opus_path
-        except Exception as e:
-            log.error(f"ffmpeg encode failed: {e} — falling back to npz")
-            raise
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-
-    # npz fallback
-    npz_path = os.path.join(AUDIO_DIR, f"{ts_str}_{tier}.npz")
-    np.savez_compressed(npz_path, audio=arr, sample_rate=np.array(sample_rate))
-    return npz_path
-
-
-# ---------------------------------------------------------------------------
-# Mock audio generator
-# ---------------------------------------------------------------------------
-_chunk_counter = 0
-
-
-def _generate_mock_chunk(sample_rate, chunk_seconds):
-    global _chunk_counter
-    import random
-
-    n_samples = sample_rate * chunk_seconds
-    _chunk_counter += 1
-    roll = random.random()
-
-    if roll < 0.6:
-        # Silence
-        arr = np.random.normal(0, 1e-6, n_samples)
-    elif roll < 0.85:
-        # Breathing: 0.25 Hz sine, low amplitude
-        t   = np.linspace(0, chunk_seconds, n_samples)
-        arr = 0.008 * np.sin(2 * np.pi * 0.25 * t) + np.random.normal(0, 0.002, n_samples)
-    else:
-        # Snoring: bandlimited noise in 60-500 Hz, higher amplitude
-        noise = np.random.normal(0, 1.0, n_samples)
-        if _SCIPY_AVAILABLE:
-            nyq  = sample_rate / 2.0
-            sos  = butter(4, [60 / nyq, 500 / nyq], btype="band", output="sos")
-            arr  = sosfilt(sos, noise) * 0.15
-        else:
-            arr = noise * 0.05
-
-    return arr.astype(np.float64)
-
-
-# ---------------------------------------------------------------------------
-# DB helpers
-# ---------------------------------------------------------------------------
 
 def _write_chunk_row(ts, tier, file_path, duration_seconds):
     try:
-        conn = get_connection(DB_PATH)
-        try:
+        with connect(DB_PATH) as conn:
             conn.execute(
-                "INSERT INTO audio_chunks (timestamp, tier, duration_seconds, file_path) VALUES (?, ?, ?, ?)",
-                (ts, tier, duration_seconds, file_path),
+                "INSERT INTO audio_chunks (timestamp, tier, duration_seconds, file_path, "
+                "pi_timestamp) VALUES (?, ?, ?, ?, ?)",
+                (ts, tier, duration_seconds, file_path, time.monotonic()),
             )
-            conn.commit()
-        finally:
-            conn.close()
     except Exception as e:
         log.error(f"DB write audio_chunk failed: {e}")
 
 
 def _write_possible_apnea(ts):
+    """Stored next to the radar events, with presence NULL: it is not a radar reading."""
     try:
-        conn = get_connection(DB_PATH)
-        try:
+        with connect(DB_PATH) as conn:
             conn.execute(
-                "INSERT INTO radar_events (timestamp, event_type, presence, still_distance, moving_distance) VALUES (?, ?, ?, ?, ?)",
-                (ts, "possible_apnea", None, None, None),
+                "INSERT INTO radar_events (timestamp, event_type) VALUES (?, 'possible_apnea')",
+                (ts,),
             )
-            conn.commit()
-        finally:
-            conn.close()
-        log.warning(f"Possible apnea flagged at {ts}")
+        log.info(f"Snoring pause at {ts}")
     except Exception as e:
         log.error(f"DB write apnea event failed: {e}")
 
 
 # ---------------------------------------------------------------------------
-# Capture helpers
+# Capture
 # ---------------------------------------------------------------------------
+def _generate_mock_chunk(sample_rate, chunk_seconds):
+    n = int(sample_rate * chunk_seconds)
+    roll = np.random.random()
+    if roll < 0.6:      # silence
+        return np.random.normal(0, 1e-6, n)
+    if roll < 0.85:     # breathing: broadband noise swelling at 15 breaths a minute
+        t = np.arange(n) / sample_rate
+        return np.random.normal(0, 0.02, n) * (0.6 + 0.4 * np.sin(2 * np.pi * 0.25 * t))
+    return _snore_band(np.random.normal(0, 1.0, n), sample_rate) * 0.5
+
 
 def _find_i2s_device():
-    if not _SD_AVAILABLE:
-        return None
-    try:
-        devices = sd.query_devices()
-        for i, d in enumerate(devices):
-            if d["max_input_channels"] > 0 and "i2s" in d["name"].lower():
-                return i
-        return None  # fall back to default
-    except Exception:
-        return None
+    """Index of the I2S input, or None for the system default."""
+    for i, device in enumerate(sd.query_devices()):
+        name = device["name"].lower()
+        if device["max_input_channels"] > 0 and any(k in name for k in ("i2s", "googlevoice")):
+            return i
+    return None
 
 
-def _record_chunk(device, sample_rate, chunk_seconds):
-    n_samples = sample_rate * chunk_seconds
-    arr = sd.rec(
-        n_samples,
-        samplerate=sample_rate,
-        channels=1,
-        dtype="int32",
-        device=device,
-        blocking=True,
+def _wait(seconds, heartbeat, status="running"):
+    """Sleep in short steps, keeping the watchdog fed and reacting to shutdown."""
+    deadline = time.monotonic() + seconds
+    while _running and time.monotonic() < deadline:
+        heartbeat.beat(status)
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+
+def _record_chunk(heartbeat):
+    """
+    Record one chunk from the microphone as a 1-D int32 array at AUDIO_SAMPLE_RATE.
+
+    The I2S driver offers only its native format (48 kHz stereo, with the INMP441 in
+    the left slot), so record that and resample here.
+    """
+    if sd is None:
+        raise RuntimeError("sounddevice (or PortAudio) is not installed")
+    device = _find_i2s_device()
+    info = sd.query_devices(device, "input")
+    rate = int(info["default_samplerate"])
+    frames = sd.rec(
+        rate * AUDIO_CHUNK_SECONDS, samplerate=rate,
+        channels=min(2, info["max_input_channels"]), dtype="int32", device=device,
     )
-    return arr[:, 0]  # flatten to 1-D
+    _wait(AUDIO_CHUNK_SECONDS, heartbeat)
+    if not _running:
+        sd.stop()
+        return None
+    sd.wait()
+    return _resample(frames[:, 0], rate, AUDIO_SAMPLE_RATE)
+
+
+def _resample(samples, rate, target):
+    if rate == target:
+        return samples
+    resampled = resample_poly(samples.astype(np.float32), target, rate)   # divides by the gcd
+    return np.clip(resampled, -2**31, 2**31 - 256).astype(np.int32)
 
 
 # ---------------------------------------------------------------------------
 # Main daemon
 # ---------------------------------------------------------------------------
-_running        = True
-_finish_chunk   = False
+_running = True
+RETRY_SECONDS = 30
 
 
-def _handle_sigterm(signum, frame):
-    global _running, _finish_chunk
-    log.info("SIGTERM received — will stop after current chunk")
-    _running      = False
-    _finish_chunk = True
+def _stop():
+    global _running
+    log.info("Shutting down")
+    _running = False
+
+
+def _process_chunk(arr, started, pauses):
+    """Classify and store one chunk that began at `started` (UTC datetime)."""
+    tier, _ = _classify(arr, AUDIO_SAMPLE_RATE)
+    file_path = None
+    if tier != "silence":
+        try:
+            file_path = _save_audio(
+                arr, AUDIO_SAMPLE_RATE, started.strftime("%Y%m%dT%H%M%S"), tier)
+        except OSError as e:
+            log.error(f"Audio save failed: {e}")   # disk full; the row still counts
+    _write_chunk_row(started.isoformat(), tier, file_path, AUDIO_CHUNK_SECONDS)
+
+    for second, loudness in enumerate(_band_envelope(arr, AUDIO_SAMPLE_RATE)):
+        pause = pauses.feed(started + timedelta(seconds=second), loudness)
+        if pause:
+            _write_possible_apnea(pause.isoformat())
+    return tier
 
 
 def run():
-    global _running
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-
+    on_shutdown(_stop)
     init_db(DB_PATH)
-    os.makedirs(AUDIO_DIR, exist_ok=True)
-
-    if MOCK_HARDWARE or not _SD_AVAILABLE:
-        device_name = "MOCK"
-        device_id   = None
-        log.info(
-            f"Audio chunker started — MOCK mode  sr={AUDIO_SAMPLE_RATE}  chunk={AUDIO_CHUNK_SECONDS}s"
-        )
-        print(
-            f"Audio chunker started — MOCK mode  sr={AUDIO_SAMPLE_RATE}  chunk={AUDIO_CHUNK_SECONDS}s"
-        )
-    else:
-        device_id = _find_i2s_device()
-        try:
-            device_info = sd.query_devices(device_id)
-            device_name = device_info["name"]
-        except Exception:
-            device_name = "default"
-        log.info(
-            f"Audio chunker started — device='{device_name}'  "
-            f"sr={AUDIO_SAMPLE_RATE}  chunk={AUDIO_CHUNK_SECONDS}s"
-        )
-        print(
-            f"Audio chunker started — device='{device_name}'  "
-            f"sr={AUDIO_SAMPLE_RATE}  chunk={AUDIO_CHUNK_SECONDS}s"
-        )
-
-    prev_tier = None
+    log.info(
+        f"Audio chunker started -- {'MOCK' if MOCK_HARDWARE else 'I2S mic'}  "
+        f"sr={AUDIO_SAMPLE_RATE}  chunk={AUDIO_CHUNK_SECONDS}s"
+    )
+    heartbeat = Heartbeat("audio", DB_PATH)
+    heartbeat.ready()
+    pauses = SnorePauseDetector()
+    failing = False
 
     while _running:
+        started = utcnow()
         try:
-            # --- Capture / generate chunk ------------------------------------
-            if MOCK_HARDWARE or not _SD_AVAILABLE:
+            if MOCK_HARDWARE:
                 arr = _generate_mock_chunk(AUDIO_SAMPLE_RATE, AUDIO_CHUNK_SECONDS)
+                _wait(AUDIO_CHUNK_SECONDS, heartbeat)
             else:
-                while True:
-                    try:
-                        arr = _record_chunk(device_id, AUDIO_SAMPLE_RATE, AUDIO_CHUNK_SECONDS)
-                        break
-                    except Exception as e:
-                        log.error(f"Audio capture failed: {e} — retrying in 5s")
-                        time.sleep(5)
-                        if not _running:
-                            return
-
-            ts_str = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
-            ts_iso = datetime.utcnow().isoformat()
-
-            # --- Classify ----------------------------------------------------
-            tier, _ = _classify(arr, AUDIO_SAMPLE_RATE)
-
-            # --- Apnea check -------------------------------------------------
-            if tier == "silence" and prev_tier == "snore":
-                _write_possible_apnea(ts_iso)
-
-            # --- Persist -----------------------------------------------------
-            if tier == "silence":
-                _write_chunk_row(ts_iso, "silence", None, AUDIO_CHUNK_SECONDS)
-                log.debug(f"Chunk {ts_str}: silence")
-            else:
-                try:
-                    file_path = _save_audio(arr, AUDIO_SAMPLE_RATE, ts_str, tier)
-                except Exception as e:
-                    log.error(f"Audio save failed: {e} — saving npz fallback")
-                    try:
-                        npz_path = os.path.join(AUDIO_DIR, f"{ts_str}_{tier}.npz")
-                        np.savez_compressed(npz_path, audio=arr, sample_rate=np.array(AUDIO_SAMPLE_RATE))
-                        file_path = npz_path
-                    except Exception as e2:
-                        log.error(f"npz fallback also failed: {e2}")
-                        file_path = None
-                _write_chunk_row(ts_iso, tier, file_path, AUDIO_CHUNK_SECONDS)
-                log.debug(f"Chunk {ts_str}: {tier}  file={file_path}")
-
-            prev_tier = tier
-
+                arr = _record_chunk(heartbeat)
         except Exception as e:
-            log.error(f"Unhandled error in audio loop: {e}")
-            time.sleep(5)
+            if not failing:
+                log.error(f"Audio capture failed: {e} -- retrying every {RETRY_SECONDS}s")
+                heartbeat.record("no microphone")
+            failing = True
+            _wait(RETRY_SECONDS, heartbeat, "no microphone")
+            continue
+        if failing:
+            log.info("Microphone is recording again")
+            failing = False
+        if arr is None:
+            break
+        try:
+            _process_chunk(arr, started, pauses)
+        except Exception as e:
+            log.error(f"Chunk processing failed: {e}", exc_info=True)
+        heartbeat.beat()
 
     log.info("Audio chunker stopped")
 

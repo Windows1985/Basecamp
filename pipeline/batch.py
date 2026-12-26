@@ -1,7 +1,12 @@
 """
 Master pipeline orchestrator — runs the full morning analysis in sequence.
-Triggered by the presence watcher after bed exit is detected.
+Started by the sleep-mode daemon after bed exit.
+
+    python pipeline/batch.py                # most recent finished session
+    python pipeline/batch.py --session 3
+    python pipeline/batch.py --all          # re-process every night, no notifications
 """
+import argparse
 import os
 import sys
 import traceback
@@ -9,66 +14,124 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from server.db import get_connection, get_latest_session_id
-from server.config import MIN_SLEEP_HOURS
+from server import config
+from server.db import connect, get_latest_session_id, init_db
+from server.timeutil import local_hhmm, utc_iso, utcnow
+
+_PRUNE_BATCH = 50_000
 
 
-def run_pipeline(session_id=None, db_path=None):
+def _step_calibrate(db_path):
+    from pipeline.calibrate import calibration_due, compute_thresholds
+    if not calibration_due(db_path):
+        return "thresholds are up to date"
+    thresholds = compute_thresholds(db_path)
+    if thresholds is None:
+        return "default thresholds (fewer than 7 nights)"
+    return (f"thresholds updated from {thresholds.nights_used} nights: "
+            f"movement [{thresholds.movement_low:.3f}, {thresholds.movement_high:.3f}], "
+            f"breathing [{thresholds.breathing_low:.1f}, {thresholds.breathing_high:.1f}] BPM")
+
+
+def _step_backup(db_path):
+    """One backup a day, taken before anything is changed."""
+    from server.backup import run_backup
+    backups = Path(db_path).resolve().parent / "backups"
+    if any(backups.glob(f"basecamp_{datetime.now():%Y%m%d}_*.db")):
+        return "already done today"
+    if not run_backup(db_path=db_path):
+        raise RuntimeError("backup failed, see logs/backup.log")
+    return "created"
+
+
+def _step_retrain(db_path):
+    from pipeline.staging import MODEL_VERSION, _load_model, retrain_staging_model
+    with connect(db_path) as conn:
+        nights = conn.execute(
+            "SELECT COUNT(DISTINCT session_id) FROM sleep_stages").fetchone()[0]
+    if nights < config.STAGING_MIN_NIGHTS_ML:
+        return f"staging model needs {config.STAGING_MIN_NIGHTS_ML} nights, have {nights}"
+    if nights % 7 and _load_model() is not None:
+        return f"staging model v{MODEL_VERSION} is up to date"
+    return ("staging model trained" if retrain_staging_model(db_path)
+            else "not enough staged data for the staging model")
+
+
+def _delete_old_rows(db_path, table, days):
+    """Delete in slices: one huge DELETE would lock out the overnight daemons."""
+    cutoff, deleted = utc_iso(utcnow() - timedelta(days=days)), 0
+    while True:
+        with connect(db_path) as conn:
+            count = conn.execute(
+                f"DELETE FROM {table} WHERE id IN "
+                f"(SELECT id FROM {table} WHERE timestamp < ? LIMIT {_PRUNE_BATCH})", (cutoff,),
+            ).rowcount
+        deleted += count
+        if count < _PRUNE_BATCH:
+            return deleted
+
+
+def _step_prune(db_path):
+    """Drop raw data past its retention. Features, stages and scores are kept forever."""
+    csi = _delete_old_rows(db_path, "csi_variance", config.CSI_RAW_RETENTION_DAYS)
+    radar = _delete_old_rows(db_path, "radar_events", config.RADAR_RETENTION_DAYS)
+
+    cutoff = utcnow() - timedelta(days=config.AUDIO_RETENTION_DAYS)
+    files = 0
+    for path in Path(config.AUDIO_DIR).glob("*"):
+        try:
+            if (path.suffix in (".opus", ".npz")
+                    and path.stat().st_mtime < (datetime.now() - timedelta(
+                        days=config.AUDIO_RETENTION_DAYS)).timestamp()):
+                path.unlink()
+                files += 1
+        except OSError:
+            pass
+    with connect(db_path) as conn:
+        conn.execute("UPDATE audio_chunks SET file_path = NULL "
+                     "WHERE file_path IS NOT NULL AND timestamp < ?", (utc_iso(cutoff),))
+    return f"removed {csi} raw CSI rows, {radar} radar rows, {files} audio files"
+
+
+def _load_session(session_id, db_path):
+    if session_id is None:
+        session_id = get_latest_session_id(db_path, finished_only=True)
+    if session_id is None:
+        raise RuntimeError("No finished sleep sessions in the database")
+    with connect(db_path) as conn:
+        session = conn.execute(
+            "SELECT id, bed_entry, bed_exit, duration_hours FROM sleep_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+    if session is None:
+        raise RuntimeError(f"Session {session_id} not found")
+    if session["bed_exit"] is None or session["duration_hours"] is None:
+        raise RuntimeError(f"Session {session_id} is still being recorded")
+    if session["duration_hours"] < config.MIN_SLEEP_HOURS:
+        raise RuntimeError(
+            f"Session {session_id} lasted {session['duration_hours']:.1f}h, below the "
+            f"{config.MIN_SLEEP_HOURS}h minimum")
+    return session
+
+
+def _show(value, spec):
+    return "n/a" if value is None else format(value, spec)
+
+
+def run_pipeline(session_id=None, db_path=None, notify=True, maintenance=True):
     """
     Run the full morning pipeline for a sleep session.
 
-    session_id : int or None (defaults to most recent session)
-    db_path    : path to SQLite database
+    session_id  : int or None (defaults to the most recent finished session)
+    db_path     : path to SQLite database
+    notify      : push the report to the phone
+    maintenance : also back up, retrain and prune old raw data
 
+    A failing step is recorded and the rest still runs.
     Returns a summary dict with step results and any errors encountered.
     """
-    if db_path is None:
-        from server.config import DB_PATH
-        db_path = DB_PATH
-
-    # Pre-pipeline backup — non-fatal if it fails
-    try:
-        from server.backup import run_backup
-        if not run_backup(db_path=db_path):
-            print("[0/7] WARNING: pre-pipeline backup failed (pipeline continues)")
-        else:
-            print("[0/7] Database backed up successfully")
-    except Exception as _backup_exc:
-        print(f"[0/7] WARNING: pre-pipeline backup error: {_backup_exc}")
-
-    # Threshold calibration — only recompute after 7 new nights since last run
-    try:
-        _should_calibrate = True
-        try:
-            _cal_conn = get_connection(db_path)
-            try:
-                _n_complete = _cal_conn.execute(
-                    "SELECT COUNT(*) FROM sleep_sessions WHERE bed_exit IS NOT NULL"
-                ).fetchone()[0]
-                _last_thr = _cal_conn.execute(
-                    "SELECT nights_used FROM personal_thresholds WHERE is_active=1 "
-                    "ORDER BY computed_at DESC LIMIT 1"
-                ).fetchone()
-            finally:
-                _cal_conn.close()
-            if _last_thr is not None:
-                _should_calibrate = (_n_complete - _last_thr["nights_used"]) >= 7
-        except Exception:
-            pass  # table not yet created — let compute_thresholds handle it
-
-        if _should_calibrate:
-            from pipeline.calibrate import compute_thresholds
-            _thr = compute_thresholds(db_path)
-            if _thr is not None:
-                print(
-                    f"[0b/7] Thresholds updated from {_thr.nights_used} nights: "
-                    f"movement=[{_thr.movement_low:.3f}, {_thr.movement_high:.3f}]  "
-                    f"breathing=[{_thr.breathing_low:.1f}, {_thr.breathing_high:.1f}] BPM"
-                )
-            else:
-                print("[0b/7] Threshold calibration: insufficient data (< 7 nights)")
-    except Exception as _cal_exc:
-        print(f"[0b/7] WARNING: calibration error: {_cal_exc}")
+    db_path = db_path or config.DB_PATH
+    init_db(db_path)
 
     summary = {
         "session_id":         None,
@@ -83,227 +146,142 @@ def run_pipeline(session_id=None, db_path=None):
         "errors":             [],
     }
 
-    # ---- Step 1: Identify session ----------------------------------------
-    try:
-        if session_id is None:
-            session_id = get_latest_session_id(db_path)
-        if session_id is None:
-            raise RuntimeError("No sleep sessions found in database")
-
-        conn = get_connection(db_path)
+    def step(name, function):
+        """Run one step; print its message, or record the error."""
         try:
-            session = conn.execute(
-                "SELECT bed_entry, bed_exit, duration_hours FROM sleep_sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
-        finally:
-            conn.close()
+            print(f"[{name}] {function()}")
+        except Exception as e:
+            summary["errors"].append(f"{name}: {e}")
+            print(f"[{name}] FAILED: {e}")
+            traceback.print_exc()
 
-        if session is None:
-            raise RuntimeError(f"Session {session_id} not found")
-
-        if session["duration_hours"] < MIN_SLEEP_HOURS:
-            raise RuntimeError(
-                f"Session duration {session['duration_hours']:.1f}h is below "
-                f"minimum {MIN_SLEEP_HOURS}h threshold"
-            )
-
-        summary["session_id"] = session_id
-        print(f"[1/7] Session {session_id}: "
-              f"{session['bed_entry']} → {session['bed_exit']} "
-              f"({session['duration_hours']:.1f}h)")
+    try:
+        session = _load_session(session_id, db_path)
     except Exception as e:
-        summary["errors"].append(f"Step 1 (identify session): {e}")
-        print(f"[1/7] FAILED: {e}")
+        summary["errors"].append(f"session: {e}")
+        print(f"[session] FAILED: {e}")
         return summary
+    session_id = summary["session_id"] = session["id"]
+    print(f"[session] {session_id}: {local_hhmm(session['bed_entry'])} to "
+          f"{local_hhmm(session['bed_exit'])} ({session['duration_hours']:.1f}h)")
 
-    # ---- Step 2: Feature extraction ---------------------------------------
-    try:
+    def features():
         from pipeline.features import extract_features
-        features = extract_features(session_id, db_path)
-        summary["features"] = features
-        print(
-            f"[2/7] Features extracted — "
-            f"deep {features['deep_sleep_proportion']*100:.0f}%, "
-            f"REM {features['rem_proportion']*100:.0f}%, "
-            f"awakenings {features['awakening_count']}, "
-            f"peak CO2 {features['peak_co2']:.0f}ppm"
-        )
-    except Exception as e:
-        summary["errors"].append(f"Step 2 (features): {e}")
-        print(f"[2/7] FAILED: {e}")
-        traceback.print_exc()
+        f = summary["features"] = extract_features(session_id, db_path)
+        return (f"breathing {_show(f['mean_breathing_rate'], '.1f')} BPM, "
+                f"peak CO2 {_show(f['peak_co2'], '.0f')} ppm, "
+                f"snoring {_show(f['snoring_duration_minutes'], '.0f')} min")
 
-    # ---- Step 2.5: Sleep stage classification --------------------------------
-    try:
+    def staging():
+        from pipeline.features import STAGING_KEYS, save_features
         from pipeline.staging import classify_session
-        staging = classify_session(session_id, db_path)
-        if staging:
-            # Merge real staging metrics into features (overrides heuristic placeholders)
-            summary["features"].update({
-                "deep_sleep_proportion":       staging["deep_sleep_proportion"],
-                "rem_proportion":              staging["rem_proportion"],
-                "awakening_count":             staging["awakening_count"],
-                "sleep_onset_latency_minutes": staging["sleep_onset_latency_minutes"],
-                "sleep_efficiency":            staging["sleep_efficiency"],
-            })
-            summary["staging"] = staging
-            print(
-                f"[2.5/7] Staging: deep={staging['deep_sleep_proportion']*100:.0f}%  "
-                f"rem≈{staging['rem_proportion_estimate']*100:.0f}%  "
-                f"awakenings={staging['awakening_count']}  "
-                f"onset={staging['sleep_onset_latency_minutes']:.0f}min"
-            )
-        else:
-            print("[2.5/7] Staging skipped (no CSI data)")
-    except Exception as e:
-        summary["errors"].append(f"Step 2.5 (staging): {e}")
-        print(f"[2.5/7] FAILED: {e}")
-        traceback.print_exc()
+        result = classify_session(session_id, db_path)
+        if result:
+            summary["staging"] = result
+            if summary["features"] is not None:
+                summary["features"].update({k: result[k] for k in STAGING_KEYS})
+                # Until now this was the time in bed
+                summary["features"]["total_sleep_duration_hours"] *= result["sleep_efficiency"]
+        if summary["features"] is not None:
+            save_features(session_id, summary["features"], db_path)
+        if not result:
+            return "skipped (no CSI data)"
+        return (f"deep {result['deep_sleep_proportion']:.0%}, "
+                f"REM ~{result['rem_proportion']:.0%}, "
+                f"{result['awakening_count']} awakenings, "
+                f"asleep after {result['sleep_onset_latency_minutes']:.0f} min")
 
-    # ---- Step 3: Recovery scoring ----------------------------------------
-    try:
-        if summary["features"] is None:
-            raise RuntimeError("No features available")
+    def scoring():
         from pipeline.score import calculate_recovery_score
-        scores = calculate_recovery_score(summary["features"], session_id, db_path)
-        summary["scores"] = scores
-        print(
-            f"[3/7] Recovery score: {scores['total_score']}/100  "
-            f"(arch {scores['architecture_score']}  "
-            f"cont {scores['continuity_score']}  "
-            f"brth {scores['breathing_score']}  "
-            f"env {scores['environment_score']})"
-        )
-    except Exception as e:
-        summary["errors"].append(f"Step 3 (scoring): {e}")
-        print(f"[3/7] FAILED: {e}")
-        traceback.print_exc()
+        if summary["features"] is None:
+            raise RuntimeError("no features")
+        s = summary["scores"] = calculate_recovery_score(
+            summary["features"], session_id, db_path)
+        return (f"{_show(s['total_score'], '.1f')}/100 "
+                f"(architecture {_show(s['architecture_score'], '.0f')}, "
+                f"continuity {_show(s['continuity_score'], '.0f')}, "
+                f"breathing {_show(s['breathing_score'], '.0f')}, "
+                f"environment {_show(s['environment_score'], '.0f')})")
 
-    # ---- Step 4: SHAP attribution -----------------------------------------
-    try:
-        if summary["features"] is None or summary["scores"] is None:
-            raise RuntimeError("Features or scores unavailable")
+    def attribution():
         from pipeline.attribution import generate_attribution
-        positives, negatives, persistent_factors = generate_attribution(
-            session_id, summary["features"], summary["scores"], db_path
-        )
-        summary["positives"]          = positives
-        summary["negatives"]          = negatives
-        summary["persistent_factors"] = persistent_factors
-        print(
-            f"[4/7] Attribution — {len(positives)} positive, {len(negatives)} negative factors, "
-            f"{len(persistent_factors)} persistent trend(s)"
-        )
-    except Exception as e:
-        summary["errors"].append(f"Step 4 (attribution): {e}")
-        print(f"[4/7] FAILED: {e}")
-        traceback.print_exc()
+        if summary["scores"] is None:
+            raise RuntimeError("no scores")
+        positives, negatives, persistent = generate_attribution(
+            session_id, summary["features"], summary["scores"], db_path)
+        summary.update(positives=positives, negatives=negatives, persistent_factors=persistent)
+        return (f"{len(positives)} positive, {len(negatives)} negative, "
+                f"{len(persistent)} persistent trend(s)")
 
-    # ---- Step 5: Anomaly detection ----------------------------------------
-    try:
+    def anomaly():
         from pipeline.anomaly import detect_anomaly
         is_anomaly, description = detect_anomaly(session_id, db_path)
         summary["anomaly"] = {"is_anomaly": is_anomaly, "description": description}
-        if is_anomaly is None:
-            print("[5/7] Anomaly detection skipped (insufficient baseline data)")
-        elif is_anomaly:
-            print(f"[5/7] ANOMALY: {description}")
-        else:
-            print(f"[5/7] No anomaly detected")
-    except Exception as e:
-        summary["errors"].append(f"Step 5 (anomaly): {e}")
-        print(f"[5/7] FAILED: {e}")
-        traceback.print_exc()
+        return description or "skipped (needs 7 earlier nights)"
 
-    # ---- Step 6: Generate and send ntfy report ----------------------------
-    try:
+    def report():
         from pipeline.report import generate_report
-        report = generate_report(session_id, db_path)
-        summary["report"] = report
-        print(f"[6/7] Report generated and sent via ntfy")
-    except Exception as e:
-        summary["errors"].append(f"Step 6 (report): {e}")
-        print(f"[6/7] FAILED: {e}")
-        traceback.print_exc()
+        if summary["scores"] is None:
+            raise RuntimeError("no scores")
+        summary["report"] = generate_report(session_id, db_path, send=notify)
+        return "sent" if notify else "built"
 
-    # ---- Step 7: Retrain models if enough sessions exist ------------------
-    try:
-        conn = get_connection(db_path)
-        try:
-            session_count = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM sleep_sessions"
-            ).fetchone()["cnt"]
-        finally:
-            conn.close()
+    def status():
+        value = "COMPLETE" if summary["scores"] else "FAILED"
+        with connect(db_path) as conn:
+            conn.execute("UPDATE sleep_sessions SET status=? WHERE id=?", (value, session_id))
+        return value
 
-        # Anomaly model: retrain after >= 7 sessions
-        if session_count >= 7:
-            from pipeline.anomaly import train_baseline
-            trained = train_baseline(db_path)
-            if trained:
-                print(f"[7/7] Anomaly model retrained on {session_count} sessions")
-            else:
-                print(f"[7/7] Anomaly model training skipped (< 7 sessions with scores)")
-        else:
-            print(f"[7/7] Anomaly model training skipped ({session_count} sessions total, need 7)")
-
-        # Staging model: retrain at >= 14 sessions and every 7 thereafter
-        from server.config import STAGING_MIN_NIGHTS_ML
-        if session_count >= STAGING_MIN_NIGHTS_ML and session_count % 7 == 0:
-            from pipeline.staging import retrain_staging_model
-            if retrain_staging_model(db_path):
-                print(f"[7/7] Staging model retrained on {session_count} sessions")
-            else:
-                print("[7/7] Staging model retrain skipped (insufficient staged data)")
-    except Exception as e:
-        summary["errors"].append(f"Step 7 (retrain): {e}")
-        print(f"[7/7] FAILED: {e}")
-        traceback.print_exc()
+    if maintenance:
+        step("backup", lambda: _step_backup(db_path))
+    step("calibrate", lambda: _step_calibrate(db_path))
+    step("features", features)
+    step("staging", staging)
+    step("score", scoring)
+    step("attribution", attribution)
+    step("anomaly", anomaly)
+    step("report", report)
+    step("status", status)
+    if maintenance:
+        step("retrain", lambda: _step_retrain(db_path))
+        step("prune", lambda: _step_prune(db_path))
 
     if summary["errors"]:
-        print(f"\nCompleted with {len(summary['errors'])} error(s):")
-        for err in summary["errors"]:
-            print(f"  - {err}")
+        print(f"Completed with {len(summary['errors'])} error(s): " + "; ".join(summary["errors"]))
     else:
-        print("\nPipeline completed successfully.")
-        _cleanup_old_audio(db_path)
-
+        print("Pipeline completed successfully.")
     return summary
 
 
-def _cleanup_old_audio(db_path):
-    """
-    Delete .opus audio files older than AUDIO_RETENTION_DAYS.
-    SQLite rows are kept; only the actual files are removed.
-    """
-    try:
-        from server.config import AUDIO_RETENTION_DAYS
-        cutoff = datetime.utcnow() - timedelta(days=AUDIO_RETENTION_DAYS)
-        audio_dir = Path(db_path).parent / "audio"
-        if not audio_dir.exists():
-            return
-        deleted = 0
-        for f in audio_dir.glob("*.opus"):
-            try:
-                mtime = datetime.utcfromtimestamp(f.stat().st_mtime)
-                if mtime < cutoff:
-                    f.unlink()
-                    deleted += 1
-            except Exception:
-                pass
-        if deleted:
-            print(f"[cleanup] Removed {deleted} audio file(s) older than {AUDIO_RETENTION_DAYS} days")
-    except Exception as e:
-        print(f"[cleanup] Audio cleanup error: {e}")
+def reprocess_all(db_path):
+    """Run every finished night again, oldest first. Returns the number that failed."""
+    init_db(db_path)
+    with connect(db_path) as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM sleep_sessions WHERE duration_hours >= ? ORDER BY bed_entry",
+            (config.MIN_SLEEP_HOURS,))]
+    failed = 0
+    for session_id in ids:
+        summary = run_pipeline(session_id, db_path, notify=False, maintenance=False)
+        failed += summary["scores"] is None
+    print(f"Re-processed {len(ids)} nights, {failed} without a score")
+    return failed
 
 
-if __name__ == "__main__":
-    import argparse
-
+def main():
     parser = argparse.ArgumentParser(description="Run the Basecamp morning pipeline")
     parser.add_argument("--session", type=int, default=None, help="Session ID")
     parser.add_argument("--db", default=None, help="Database path")
+    parser.add_argument("--all", action="store_true",
+                        help="re-process every stored night without notifications")
+    parser.add_argument("--no-notify", action="store_true", help="do not push the report")
     args = parser.parse_args()
 
-    run_pipeline(session_id=args.session, db_path=args.db)
+    if args.all:
+        return 1 if reprocess_all(args.db or config.DB_PATH) else 0
+    summary = run_pipeline(args.session, args.db, notify=not args.no_notify)
+    return 0 if summary["scores"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

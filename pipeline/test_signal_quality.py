@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from pipeline.csi import compute_signal_quality, FS, WINDOW_SAMPLES, LOW_CONFIDENCE_THRESHOLD
+from pipeline.csi import compute_signal_quality, FS, WINDOW_SAMPLES
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -64,7 +64,7 @@ class TestComputeSignalQuality(unittest.TestCase):
         """
         qualities = [compute_signal_quality(_white_noise_window(rng_seed=s)) for s in range(30)]
         mean_q = float(np.mean(qualities))
-        self.assertLess(mean_q, 0.4, msg=f"Expected mean quality < 0.4 for white noise, got {mean_q:.3f}")
+        self.assertLess(mean_q, 0.4, msg=f"white noise got {mean_q:.3f}")
 
     def test_flat_zero_returns_zero_no_error(self):
         """A flat zero signal should return 0.0 without raising."""
@@ -91,8 +91,7 @@ class TestComputeSignalQuality(unittest.TestCase):
 # ── Feature extraction ────────────────────────────────────────────────────────
 
 def _make_temp_db():
-    from server.db import init_db, get_connection, migrate_schema
-    from server.config import DB_PATH
+    from server.db import init_db, migrate_schema
     tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tf.close()
     init_db(tf.name)
@@ -100,7 +99,8 @@ def _make_temp_db():
     return tf.name
 
 
-def _insert_session(db_path, bed_entry="2026-01-01T22:00:00", bed_exit="2026-01-02T06:00:00", duration=8.0):
+def _insert_session(db_path, bed_entry="2026-01-01T22:00:00",
+                    bed_exit="2026-01-02T06:00:00", duration=8.0):
     from server.db import get_connection
     conn = get_connection(db_path)
     try:
@@ -125,7 +125,8 @@ def _insert_csi_rows(db_path, bed_entry, n_windows, qualities, bpm=14.0):
             ts = (base + timedelta(seconds=i * 30)).isoformat()
             q = qualities[i] if qualities is not None else None
             conn.execute(
-                "INSERT INTO csi_readings (timestamp, breathing_rate, movement_power, node_id, signal_quality)"
+                "INSERT INTO csi_readings "
+                "(timestamp, breathing_rate, movement_power, node_id, signal_quality)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (ts, bpm, 0.05, "fused", q),
             )
@@ -160,7 +161,8 @@ class TestFeatureExtractionQuality(unittest.TestCase):
             for i in range(n):
                 ts = (base + timedelta(seconds=i * 30)).isoformat()
                 conn.execute(
-                    "INSERT INTO csi_readings (timestamp, breathing_rate, movement_power, node_id, signal_quality)"
+                    "INSERT INTO csi_readings "
+                    "(timestamp, breathing_rate, movement_power, node_id, signal_quality)"
                     " VALUES (?, ?, ?, ?, ?)",
                     (ts, bpms_values[i], 0.05, "fused", qualities[i]),
                 )
@@ -172,7 +174,7 @@ class TestFeatureExtractionQuality(unittest.TestCase):
         # mean_br should be close to 14, not skewed toward 20
         self.assertIsNotNone(feats["mean_breathing_rate"])
         self.assertLess(feats["mean_breathing_rate"], 16.0,
-                        msg=f"Expected mean_br ~14 (low-conf excluded), got {feats['mean_breathing_rate']:.2f}")
+                        msg="low-confidence windows were not excluded")
 
     def test_breathing_rate_none_when_80pct_low_confidence(self):
         """If >80% windows are low confidence, breathing_rate_mean is None."""

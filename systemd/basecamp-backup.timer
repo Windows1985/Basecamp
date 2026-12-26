@@ -1,16 +1,9 @@
-# Installation (handled automatically by pi_setup.sh):
-#   sudo cp /home/pi/basecamp/systemd/basecamp-backup.timer /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable basecamp-backup.timer
-#   sudo systemctl start basecamp-backup.timer
-
+# The morning pipeline already backs up after every night. This covers days without one.
 [Unit]
-Description=Basecamp nightly SQLite backup timer
-Requires=basecamp-backup.service
+Description=Basecamp daily database backup
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
-AccuracySec=1min
+OnCalendar=*-*-* 13:00:00
 Persistent=true
 
 [Install]
