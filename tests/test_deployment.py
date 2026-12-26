@@ -82,3 +82,19 @@ def test_boot_settings_are_added_once(tmp_path):
     line = "append_if_missing dtoverlay=disable-bt config.txt > /dev/null;"
     _run_setup_function(tmp_path, line * 2 + "append_if_missing dtparam=i2c_arm=on config.txt")
     assert (tmp_path / "config.txt").read_text() == "dtparam=i2c_arm=on\ndtoverlay=disable-bt\n"
+
+
+@pytest.mark.parametrize("carriers, options, allowed", [
+    ({"eth0": "1", "wlan0": "1"}, "", True),
+    ({"eth0": "0", "wlan0": "1"}, "", False),        # connected over the WiFi that goes away
+    ({"wlan0": "1"}, "", False),
+    ({"eth0": "0", "wlan0": "1"}, "HOTSPOT=0", True),
+    ({"eth0": "0", "wlan0": "1"}, "OFFLINE=1", True),
+])
+def test_setup_does_not_lock_out_a_wifi_user(tmp_path, carriers, options, allowed):
+    for name, carrier in carriers.items():
+        (tmp_path / "net" / name).mkdir(parents=True)
+        (tmp_path / "net" / name / "carrier").write_text(carrier)
+    out = _run_setup_function(
+        tmp_path, f"NET_DIR=net; {options or ':'}; (check_network 2>/dev/null) && echo go || true")
+    assert out.stdout.strip().endswith("go") == allowed

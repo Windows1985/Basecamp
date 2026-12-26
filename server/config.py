@@ -59,10 +59,6 @@ SNORE_THRESHOLD = 0.05
 SNORE_FREQ_LOW = 60
 SNORE_FREQ_HIGH = 500
 
-# Node power: both ESP32 nodes draw from Pi USB-A ports (no hub).
-# Combined peak ~0.8A, within Pi 4's 1.2A USB budget.
-NODE2_USB_POWER = True   # Node 2 powered from Pi USB-A via 5m 20AWG cable
-
 # ---------------------------------------------------------------------------
 # GPIO (BCM numbering). See hardware/wiring.md for the full pin map.
 # In use elsewhere: 2/3 I2C, 14/15 UART, 7-11 SPI0, 18-21 I2S.
@@ -113,6 +109,7 @@ APP_BASE_URL = ""     # e.g. http://basecamp.local:5000 -- adds a tap-through li
 # ---------------------------------------------------------------------------
 APP_HOST = "0.0.0.0"
 APP_PORT = 5000
+APP_PASSWORD = ""   # empty = no login; pi_setup.sh generates one. Any user name works.
 
 # ---------------------------------------------------------------------------
 # Sleep mode timing (hours are local time)

@@ -91,3 +91,16 @@ def test_dashboard(client, tmp_path):
     assert client.get("/dashboard", follow_redirects=True).data == b"built"
     assert client.get("/dashboard/../secret").status_code == 404
     assert client.get("/dashboard/%2e%2e/secret").status_code == 404
+
+
+def test_password(client, monkeypatch):
+    monkeypatch.setattr(web, "APP_PASSWORD", "s3cret-ü")
+    phone = {"environ_base": {"REMOTE_ADDR": "192.168.1.20"}}
+    for path in ("/", "/history", "/health", "/dashboard/"):
+        response = client.get(path, **phone)
+        assert response.status_code == 401, path
+        assert response.headers["WWW-Authenticate"].startswith("Basic")
+    assert client.post("/log", json={"recovery": 5}, **phone).status_code == 401
+    assert client.get("/history", auth=("me", "wrong"), **phone).status_code == 401
+    assert client.get("/history", auth=("me", "s3cret-ü"), **phone).status_code == 200
+    assert client.get("/history").status_code == 200      # on the Pi itself

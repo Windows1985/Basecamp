@@ -147,7 +147,7 @@ class RealSensors:
 
 
 # ---------------------------------------------------------------------------
-# Power supply check (both ESP32 nodes share the Pi's USB supply in v4)
+# Power supply check
 # ---------------------------------------------------------------------------
 def _check_undervoltage():
     try:
@@ -158,8 +158,8 @@ def _check_undervoltage():
             return
         if int(value.split("=")[1], 16) & 0x1:   # bit 0: under-voltage right now
             log.warning(
-                f"Pi undervoltage detected ({value}). Both ESP32 nodes share the Pi USB "
-                "supply in v4 -- use the official 5V/3A adapter and 20AWG cable for Node 2."
+                f"Pi undervoltage detected ({value}): use the official 5V/3A supply and "
+                "power the ESP32 nodes from their own chargers."
             )
         else:
             log.info(f"Power supply OK ({value})")

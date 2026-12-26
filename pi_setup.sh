@@ -3,12 +3,14 @@
 # Basecamp -- Raspberry Pi 4 setup
 #
 #   git clone <repo-url> ~/basecamp
-#   sudo bash ~/basecamp/pi_setup.sh [--no-hotspot]
+#   sudo bash ~/basecamp/pi_setup.sh [--no-hotspot | --offline]
 #
 # Target: Raspberry Pi OS Lite 64-bit, Bookworm or newer. Safe to run again.
 #
-# Run it with an Ethernet cable plugged in: after the reboot wlan0 is the access
-# point for the ESP32 nodes and no longer connects to your WiFi.
+# Run it with an Ethernet cable plugged in: after the reboot wlan0 is the access point for
+# the ESP32 nodes and no longer connects to your WiFi. Without a cable the script stops,
+# unless --no-hotspot leaves the WiFi alone or --offline says that is what you want: then
+# you reach the Pi by joining its own network, at 192.168.4.1.
 # ==============================================================================
 set -euo pipefail
 
@@ -25,6 +27,7 @@ WIFI_COUNTRY="${WIFI_COUNTRY:-US}"
 SERVICES=(logger presence audio csi sleepmode web)
 
 HOTSPOT=1
+OFFLINE=0
 BOOT_CONFIG=""
 
 step() { printf '\n\033[1;34m== %s\033[0m\n' "$1"; }
@@ -64,6 +67,25 @@ check() {
     ok "$(tr -d '\0' < /proc/device-tree/model), user ${RUN_USER}, ${BASECAMP_DIR}"
 }
 
+# The hotspot takes the WiFi away, which would lock out somebody who is connected over it
+wired() {
+    local carrier net="${NET_DIR:-/sys/class/net}"
+    for carrier in "${net}"/eth*/carrier "${net}"/en*/carrier "${net}"/usb*/carrier; do
+        [ "$(cat "${carrier}" 2>/dev/null)" != 1 ] || return 0
+    done
+    return 1
+}
+
+check_network() {
+    if [ "${HOTSPOT}" -eq 0 ] || [ "${OFFLINE}" -eq 1 ]; then return; fi
+    wired || die "No Ethernet cable is connected. After this setup the Pi's WiFi is the network
+  of the ESP32 nodes, and you could no longer reach the Pi over your own WiFi. Either
+    - plug in an Ethernet cable and run this again, or
+    - add --offline: you then join the network ${AP_SSID} and use ${AP_IP}, or
+    - add --no-hotspot: the WiFi stays as it is, and there are no ESP32 nodes."
+    ok "Ethernet is connected"
+}
+
 # ── Packages ───────────────────────────────────────────────────────────────────
 packages() {
     apt-get update -qq
@@ -90,6 +112,7 @@ BASECAMP_MOCK_HARDWARE=false
 BASECAMP_NTFY_TOPIC=basecamp-$(random_string 16)
 BASECAMP_APP_BASE_URL=http://$(hostname).local:5000
 BASECAMP_AP_PASSWORD=$(random_string 12)
+BASECAMP_APP_PASSWORD=$(random_string 10)
 EOF
         ok "Created ${ENV_FILE}"
     else
@@ -258,11 +281,8 @@ EOF
        SSID ${AP_SSID}   password $(env_value BASECAMP_AP_PASSWORD)   target ${AP_IP}
 EOF
     cat << EOF
-  4. Check the wiring:      i2cdetect -y 1
-     Check the services:    systemctl status 'basecamp-*'
-                            curl http://localhost:5000/health
-     Check the screen:      sudo systemctl stop basecamp-sleepmode
-                            venv/bin/python3 server/screen.py --test
+  4. Check the hardware:    venv/bin/python3 server/selftest.py
+     Check the services:    curl http://localhost:5000/health
   5. Calibrate CO2 at an open window:
                             sudo systemctl stop basecamp-logger
                             venv/bin/python3 server/calibrate_scd40.py
@@ -270,6 +290,7 @@ EOF
 
   Log form   http://$(hostname).local:5000
   Dashboard  http://$(hostname).local:5000/dashboard/
+  Password   $(env_value BASECAMP_APP_PASSWORD) (any user name)
 EOF
 }
 
@@ -277,9 +298,10 @@ main() {
     case "${1:-}" in
         "") ;;
         --no-hotspot) HOTSPOT=0 ;;
-        *) die "Unknown option $1. Usage: sudo bash pi_setup.sh [--no-hotspot]" ;;
+        --offline) OFFLINE=1 ;;
+        *) die "Unknown option $1. Usage: sudo bash pi_setup.sh [--no-hotspot | --offline]" ;;
     esac
-    step "Checks";      check
+    step "Checks";      check; check_network
     step "Packages";    packages
     step "Settings";    settings
     step "Interfaces";  interfaces; i2c_scan

@@ -2,8 +2,10 @@
 Basecamp web app: the morning and evening log form, the JSON API and, once built,
 the dashboard at /dashboard/.
 
-There is no login. Serve it on a trusted home network only.
+With APP_PASSWORD set, every device but the Pi itself has to give it (HTTP basic auth).
+There is no HTTPS, so keep it on a home network and never forward the port.
 """
+import hmac
 import json
 import os
 import re
@@ -23,6 +25,7 @@ from pipeline.insights import compute_insights
 from pipeline.trends import load_persistent_factors
 from server.config import (
     APP_HOST,
+    APP_PASSWORD,
     APP_PORT,
     DASHBOARD_DIST,
     DB_PATH,
@@ -58,6 +61,17 @@ MAX_NOTES = 2000
 
 class BadInput(ValueError):
     """The request holds a value that cannot be stored; the message says which."""
+
+
+@app.before_request
+def _require_password():
+    if not APP_PASSWORD or request.remote_addr in ("127.0.0.1", "::1"):
+        return None
+    given = request.authorization.password if request.authorization else None
+    if given and hmac.compare_digest(given.encode(), APP_PASSWORD.encode()):
+        return None
+    return jsonify({"error": "Password required"}), 401, {
+        "WWW-Authenticate": 'Basic realm="Basecamp", charset="UTF-8"'}
 
 
 @app.before_request
